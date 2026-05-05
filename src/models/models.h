@@ -407,6 +407,18 @@ struct llm_build_llama : public llm_graph_context {
     llm_build_llama(const llama_model & model, const llm_graph_params & params);
 };
 
+struct llm_build_llama_stream_embedding : public llm_graph_context {
+    llm_build_llama_stream_embedding(const llama_model & model, const llm_graph_params & params);
+};
+
+struct llm_build_llama_stream_layer : public llm_graph_context {
+    llm_build_llama_stream_layer(const llama_model & model, const llm_graph_params & params, int il);
+};
+
+struct llm_build_llama_stream_output : public llm_graph_context {
+    llm_build_llama_stream_output(const llama_model & model, const llm_graph_params & params);
+};
+
 template <bool iswa>
 struct llm_build_llama4 : public llm_graph_context {
     llm_build_llama4(const llama_model & model, const llm_graph_params & params);

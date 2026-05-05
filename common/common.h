@@ -524,6 +524,8 @@ struct common_params {
     bool use_mmap          = true;  // enable mmap to use filesystem cache
     bool use_direct_io     = false; // read from disk without buffering
     bool use_mlock         = false; // use mlock to keep model in memory
+    bool stream_layers     = false; // enable experimental CPU-only layer streaming
+    uint32_t stream_window = 1;     // number of resident layer slots for layer streaming
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading

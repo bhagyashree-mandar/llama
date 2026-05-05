@@ -20,6 +20,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -644,6 +645,32 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 }
 
 struct llama_model::impl {
+    struct stream_weight_ref {
+        std::string name;
+        std::string suffix;
+        const llama_model_loader::llama_tensor_weight * weight = nullptr;
+        uint16_t file_idx = 0;
+        size_t file_off = 0;
+        ggml_type type = GGML_TYPE_COUNT;
+        std::array<int64_t, GGML_MAX_DIMS> ne = {};
+        size_t nbytes = 0;
+    };
+
+    struct stream_slot {
+        int resident_layer = -1;
+        uint64_t last_used = 0;
+        llama_layer layer = {};
+    };
+
+    struct stream_state {
+        uint32_t window = 1;
+        uint64_t use_counter = 0;
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buffer;
+        std::vector<stream_slot> slots;
+        std::vector<std::vector<stream_weight_ref>> layer_weights;
+    };
+
     impl() = default;
     ~impl() = default;
 
@@ -676,6 +703,9 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
+    bool stream_layers = false;
+    uint32_t stream_window = 1;
+    std::unique_ptr<stream_state> stream;
 };
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
@@ -2989,6 +3019,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const auto & use_mlock    = params.use_mlock;
     const auto & tensor_split = params.tensor_split;
+    const bool stream_layers  = params.stream_layers;
 
     const int n_layer      = hparams.n_layer;
     const int n_gpu_layers = this->n_gpu_layers();
@@ -2997,6 +3028,24 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
+
+    if (stream_layers) {
+        if (arch != LLM_ARCH_LLAMA) {
+            throw std::runtime_error("stream_layers currently supports only LLM_ARCH_LLAMA");
+        }
+        if (n_gpu_layers != 0) {
+            throw std::runtime_error("stream_layers currently supports CPU-only execution; set n_gpu_layers = 0");
+        }
+        if (params.stream_window == 0) {
+            throw std::runtime_error("stream_window must be >= 1 when stream_layers is enabled");
+        }
+        if (!ml.use_mmap) {
+            throw std::runtime_error("stream_layers currently requires mmap");
+        }
+    }
+
+    pimpl->stream_layers = stream_layers;
+    pimpl->stream_window = params.stream_window;
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
@@ -3076,6 +3125,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto TENSOR_NOT_REQUIRED    = llama_model_loader::TENSOR_NOT_REQUIRED;
     const auto TENSOR_SKIP            = llama_model_loader::TENSOR_SKIP;
     const auto TENSOR_SKIP_IF_VIRTUAL = llama_model_loader::TENSOR_SKIP_IF_VIRTUAL;
+    const auto TENSOR_STREAMING       = llama_model_loader::TENSOR_STREAMING;
 
     // create tensors for the weights
     {
@@ -3126,16 +3176,18 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 int64_t n_embd_, int64_t n_embd_q_, int64_t n_embd_k_, int64_t n_embd_v_,
                 int flags) {
             const int64_t n_embd_qkv = n_embd_q_ + n_embd_k_ + n_embd_v_;
-            layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", bid), {n_embd_, n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
-            if (layer.wqkv) {
-                layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", bid), {n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+            const auto tn_qkv = tn(LLM_TENSOR_ATTN_QKV, "weight", bid);
+            layer.wqkv = create_tensor(tn_qkv, {n_embd_, n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL | (flags & TENSOR_STREAMING));
+            const bool has_qkv = (flags & TENSOR_STREAMING) ? ml.get_weight(tn_qkv.str().c_str()) != nullptr : layer.wqkv != nullptr;
+            if (has_qkv) {
+                layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", bid), {n_embd_qkv}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL | (flags & TENSOR_STREAMING));
             } else {
                 layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", bid), {n_embd_, n_embd_q_}, flags);
                 layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", bid), {n_embd_, n_embd_k_}, flags);
                 layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", bid), {n_embd_, n_embd_v_}, flags);
-                layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "bias", bid), {n_embd_q_}, TENSOR_NOT_REQUIRED);
-                layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", bid), {n_embd_k_}, TENSOR_NOT_REQUIRED);
-                layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, TENSOR_NOT_REQUIRED);
+                layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "bias", bid), {n_embd_q_}, TENSOR_NOT_REQUIRED | (flags & TENSOR_STREAMING));
+                layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", bid), {n_embd_k_}, TENSOR_NOT_REQUIRED | (flags & TENSOR_STREAMING));
+                layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", bid), {n_embd_v_}, TENSOR_NOT_REQUIRED | (flags & TENSOR_STREAMING));
             }
         };
 
@@ -3148,6 +3200,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             case LLM_ARCH_MISTRAL3:
             case LLM_ARCH_LLAMA_EMBED:
                 {
+                    const bool stream_llama_layers = pimpl->stream_layers && arch == LLM_ARCH_LLAMA;
+                    if (stream_llama_layers && n_expert != 0) {
+                        throw std::runtime_error("stream_layers does not support LLaMA MoE layers");
+                    }
+                    const int layer_weight_flags = stream_llama_layers ? TENSOR_STREAMING : 0;
+
                     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
                     // output
@@ -3162,15 +3220,15 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                     for (int i = 0; i < n_layer; ++i) {
                         auto & layer = layers[i];
 
-                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
+                        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, layer_weight_flags);
 
-                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
-                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+                        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, layer_weight_flags);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, layer_weight_flags);
 
                         // optional bias tensors
-                        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                        layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED | layer_weight_flags);
 
-                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+                        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, layer_weight_flags);
 
                         if (hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
                             layer.rope_long  = create_tensor(tn(LLM_TENSOR_ROPE_FACTORS_LONG,  "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
@@ -3181,14 +3239,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         }
 
                         if (n_expert == 0) {
-                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
-                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
-                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
+                            layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, layer_weight_flags);
+                            layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, layer_weight_flags);
+                            layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, layer_weight_flags);
 
                             // optional MLP bias
-                            layer.ffn_gate_b = create_tensor(tn(LLM_TENSOR_FFN_GATE, "bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
-                            layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
-                            layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias", i), {n_ff}, TENSOR_NOT_REQUIRED);
+                            layer.ffn_gate_b = create_tensor(tn(LLM_TENSOR_FFN_GATE, "bias", i), {n_ff}, TENSOR_NOT_REQUIRED | layer_weight_flags);
+                            layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED | layer_weight_flags);
+                            layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias", i), {n_ff}, TENSOR_NOT_REQUIRED | layer_weight_flags);
                         } else {
                             layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert}, 0);
                             layer.ffn_gate_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS, "weight", i), {n_embd,   n_ff, n_expert}, TENSOR_NOT_REQUIRED);
@@ -8056,6 +8114,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (pimpl->stream_layers) {
+        init_streaming_state(ml);
+    }
+
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
@@ -8063,6 +8125,190 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     }
 
     return true;
+}
+
+void llama_model::init_streaming_state(const llama_model_loader & ml) {
+    GGML_ASSERT(pimpl->stream_layers);
+    GGML_ASSERT(arch == LLM_ARCH_LLAMA);
+    GGML_ASSERT(params.stream_window >= 1);
+
+    auto mk_tensor = [&](ggml_context * ctx, uint32_t slot_id, const std::string & src_name, bool required) -> ggml_tensor * {
+        const ggml_tensor * meta = ml.get_tensor_meta(src_name.c_str());
+        if (meta == nullptr) {
+            if (required) {
+                throw std::runtime_error(format("%s: missing required streaming tensor '%s'", __func__, src_name.c_str()));
+            }
+            return nullptr;
+        }
+
+        ggml_tensor * tensor = ggml_dup_tensor(ctx, meta);
+        ggml_set_name(tensor, format("stream.%u.%s", slot_id, src_name.c_str()).c_str());
+        return tensor;
+    };
+
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (cpu_dev == nullptr) {
+        throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(cpu_dev);
+
+    const std::string prefix = "blk.0.";
+    const bool has_qkv = ml.get_tensor_meta((prefix + "attn_qkv.weight").c_str()) != nullptr;
+
+    struct stream_tensor_template {
+        std::string suffix;
+        bool required;
+        const ggml_tensor * meta;
+    };
+
+    auto get_template = [&](const std::string & suffix, bool required) -> stream_tensor_template {
+        const std::string name = prefix + suffix;
+        const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
+        if (meta == nullptr && required) {
+            throw std::runtime_error(format("%s: missing required streaming tensor '%s'", __func__, name.c_str()));
+        }
+        return { suffix, required, meta };
+    };
+
+    std::vector<stream_tensor_template> templates;
+    templates.push_back(get_template("attn_norm.weight", true));
+    if (has_qkv) {
+        templates.push_back(get_template("attn_qkv.weight", true));
+        templates.push_back(get_template("attn_qkv.bias", false));
+    } else {
+        templates.push_back(get_template("attn_q.weight", true));
+        templates.push_back(get_template("attn_k.weight", true));
+        templates.push_back(get_template("attn_v.weight", true));
+        templates.push_back(get_template("attn_q.bias", false));
+        templates.push_back(get_template("attn_k.bias", false));
+        templates.push_back(get_template("attn_v.bias", false));
+    }
+    templates.push_back(get_template("attn_output.weight", true));
+    templates.push_back(get_template("attn_output.bias", false));
+    templates.push_back(get_template("ffn_norm.weight", true));
+    templates.push_back(get_template("ffn_gate.weight", true));
+    templates.push_back(get_template("ffn_down.weight", true));
+    templates.push_back(get_template("ffn_up.weight", true));
+    templates.push_back(get_template("ffn_gate.bias", false));
+    templates.push_back(get_template("ffn_down.bias", false));
+    templates.push_back(get_template("ffn_up.bias", false));
+
+    auto validate_against_template = [&](int il, const stream_tensor_template & tmpl) -> impl::stream_weight_ref {
+        const std::string name = format("blk.%d.%s", il, tmpl.suffix.c_str());
+        const auto * weight = ml.get_weight(name.c_str());
+        const ggml_tensor * meta = weight ? weight->tensor : nullptr;
+
+        if (meta == nullptr) {
+            if (tmpl.required) {
+                throw std::runtime_error(format("%s: missing required streaming tensor '%s'", __func__, name.c_str()));
+            }
+            return {};
+        }
+
+        if (tmpl.meta == nullptr) {
+            throw std::runtime_error(format("%s: optional streaming tensor '%s' exists but template tensor 'blk.0.%s' is missing",
+                __func__, name.c_str(), tmpl.suffix.c_str()));
+        }
+        if (meta->type != tmpl.meta->type) {
+            throw std::runtime_error(format("%s: tensor '%s' type mismatch; expected %s, got %s",
+                __func__, name.c_str(), ggml_type_name(tmpl.meta->type), ggml_type_name(meta->type)));
+        }
+        for (int idim = 0; idim < GGML_MAX_DIMS; ++idim) {
+            if (meta->ne[idim] != tmpl.meta->ne[idim]) {
+                throw std::runtime_error(format("%s: tensor '%s' shape mismatch; expected %s, got %s",
+                    __func__, name.c_str(), llama_format_tensor_shape(tmpl.meta).c_str(), llama_format_tensor_shape(meta).c_str()));
+            }
+        }
+        if (ggml_nbytes(meta) != ggml_nbytes(tmpl.meta)) {
+            throw std::runtime_error(format("%s: tensor '%s' byte size mismatch; expected %zu, got %zu",
+                __func__, name.c_str(), ggml_nbytes(tmpl.meta), ggml_nbytes(meta)));
+        }
+
+        impl::stream_weight_ref ref;
+        ref.name = name;
+        ref.suffix = tmpl.suffix;
+        ref.weight = weight;
+        ref.file_idx = weight->idx;
+        ref.file_off = weight->offs;
+        ref.type = meta->type;
+        for (int idim = 0; idim < GGML_MAX_DIMS; ++idim) {
+            ref.ne[idim] = meta->ne[idim];
+        }
+        ref.nbytes = ggml_nbytes(meta);
+        return ref;
+    };
+
+    const size_t n_tensors_per_slot = has_qkv ? 12 : 16;
+    ggml_init_params ctx_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * n_tensors_per_slot * params.stream_window,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+
+    auto stream = std::make_unique<impl::stream_state>();
+    stream->window = params.stream_window;
+    stream->layer_weights.resize(hparams.n_layer);
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        auto & layer_weights = stream->layer_weights[il];
+        layer_weights.reserve(templates.size());
+        for (const auto & tmpl : templates) {
+            impl::stream_weight_ref ref = validate_against_template(il, tmpl);
+            if (ref.weight != nullptr) {
+                layer_weights.push_back(std::move(ref));
+            }
+        }
+    }
+
+    stream->ctx.reset(ggml_init(ctx_params));
+    if (!stream->ctx) {
+        throw std::runtime_error(format("%s: failed to create streaming ggml context", __func__));
+    }
+
+    stream->slots.resize(stream->window);
+    for (uint32_t slot_id = 0; slot_id < stream->window; ++slot_id) {
+        auto & layer = stream->slots[slot_id].layer;
+
+        layer.attn_norm = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_norm.weight", true);
+        if (has_qkv) {
+            layer.wqkv   = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_qkv.weight", true);
+            layer.wqkv_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_qkv.bias", false);
+        } else {
+            layer.wq   = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_q.weight", true);
+            layer.wk   = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_k.weight", true);
+            layer.wv   = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_v.weight", true);
+            layer.wq_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_q.bias", false);
+            layer.wk_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_k.bias", false);
+            layer.wv_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_v.bias", false);
+        }
+        layer.wo      = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_output.weight", true);
+        layer.wo_b    = mk_tensor(stream->ctx.get(), slot_id, prefix + "attn_output.bias", false);
+        layer.ffn_norm = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_norm.weight", true);
+        layer.ffn_gate = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_gate.weight", true);
+        layer.ffn_down = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_down.weight", true);
+        layer.ffn_up   = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_up.weight", true);
+        layer.ffn_gate_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_gate.bias", false);
+        layer.ffn_down_b = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_down.bias", false);
+        layer.ffn_up_b   = mk_tensor(stream->ctx.get(), slot_id, prefix + "ffn_up.bias", false);
+    }
+
+    stream->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(stream->ctx.get(), cpu_buft));
+    if (!stream->buffer) {
+        throw std::runtime_error(format("%s: failed to allocate streaming layer pool", __func__));
+    }
+    ggml_backend_buffer_set_usage(stream->buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    for (ggml_tensor * tensor = ggml_get_first_tensor(stream->ctx.get()); tensor != nullptr; tensor = ggml_get_next_tensor(stream->ctx.get(), tensor)) {
+        if (tensor->buffer != stream->buffer.get() || tensor->data == nullptr) {
+            throw std::runtime_error(format("%s: streaming tensor '%s' was not allocated from the shared streaming pool",
+                __func__, ggml_get_name(tensor)));
+        }
+    }
+
+    LLAMA_LOG_INFO("%s: stream_window = %u\n", __func__, stream->window);
+    LLAMA_LOG_INFO("%s: %12s streaming layer pool size = %8.2f MiB\n",
+            __func__, ggml_backend_buffer_name(stream->buffer.get()), ggml_backend_buffer_get_size(stream->buffer.get()) / 1024.0 / 1024.0);
+
+    pimpl->stream = std::move(stream);
 }
 
 std::string llama_model::arch_name() const {
@@ -8099,6 +8345,202 @@ uint32_t llama_model::n_gpu_layers() const {
 
 llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
+}
+
+bool llama_model::uses_streaming_layers() const {
+    return pimpl->stream_layers;
+}
+
+uint32_t llama_model::stream_window() const {
+    return pimpl->stream_window;
+}
+
+int llama_model::find_resident_slot(int il) const {
+    if (!pimpl->stream) {
+        return -1;
+    }
+
+    for (size_t is = 0; is < pimpl->stream->slots.size(); ++is) {
+        if (pimpl->stream->slots[is].resident_layer == il) {
+            return (int) is;
+        }
+    }
+
+    return -1;
+}
+
+int llama_model::select_victim_slot() const {
+    GGML_ASSERT(pimpl->stream != nullptr);
+    GGML_ASSERT(!pimpl->stream->slots.empty());
+
+    size_t best = 0;
+    for (size_t is = 0; is < pimpl->stream->slots.size(); ++is) {
+        const auto & slot = pimpl->stream->slots[is];
+        if (slot.resident_layer < 0) {
+            return (int) is;
+        }
+        if (slot.last_used < pimpl->stream->slots[best].last_used) {
+            best = is;
+        }
+    }
+
+    return (int) best;
+}
+
+void llama_model::load_layer_into_slot(int il, int slot_idx) const {
+    if (!pimpl->stream) {
+        throw std::runtime_error(format("%s: streaming state is not initialized", __func__));
+    }
+    if (il < 0 || il >= (int) hparams.n_layer) {
+        throw std::runtime_error(format("%s: layer index %d is out of range", __func__, il));
+    }
+    if (slot_idx < 0 || slot_idx >= (int) pimpl->stream->slots.size()) {
+        throw std::runtime_error(format("%s: slot index %d is out of range", __func__, slot_idx));
+    }
+    if (pimpl->mappings.empty()) {
+        throw std::runtime_error(format("%s: mmap sources are not available", __func__));
+    }
+
+    const auto & weights = pimpl->stream->layer_weights.at(il);
+    const auto & layer   = pimpl->stream->slots.at(slot_idx).layer;
+
+    auto get_dst_tensor = [&](const std::string & suffix) -> ggml_tensor * {
+        if (suffix == "attn_norm.weight") {
+            return layer.attn_norm;
+        }
+        if (suffix == "attn_qkv.weight") {
+            return layer.wqkv;
+        }
+        if (suffix == "attn_qkv.bias") {
+            return layer.wqkv_b;
+        }
+        if (suffix == "attn_q.weight") {
+            return layer.wq;
+        }
+        if (suffix == "attn_k.weight") {
+            return layer.wk;
+        }
+        if (suffix == "attn_v.weight") {
+            return layer.wv;
+        }
+        if (suffix == "attn_q.bias") {
+            return layer.wq_b;
+        }
+        if (suffix == "attn_k.bias") {
+            return layer.wk_b;
+        }
+        if (suffix == "attn_v.bias") {
+            return layer.wv_b;
+        }
+        if (suffix == "attn_output.weight") {
+            return layer.wo;
+        }
+        if (suffix == "attn_output.bias") {
+            return layer.wo_b;
+        }
+        if (suffix == "ffn_norm.weight") {
+            return layer.ffn_norm;
+        }
+        if (suffix == "ffn_gate.weight") {
+            return layer.ffn_gate;
+        }
+        if (suffix == "ffn_down.weight") {
+            return layer.ffn_down;
+        }
+        if (suffix == "ffn_up.weight") {
+            return layer.ffn_up;
+        }
+        if (suffix == "ffn_gate.bias") {
+            return layer.ffn_gate_b;
+        }
+        if (suffix == "ffn_down.bias") {
+            return layer.ffn_down_b;
+        }
+        if (suffix == "ffn_up.bias") {
+            return layer.ffn_up_b;
+        }
+
+        return nullptr;
+    };
+
+    for (const auto & ref : weights) {
+        ggml_tensor * dst = get_dst_tensor(ref.suffix);
+        if (dst == nullptr) {
+            throw std::runtime_error(format("%s: missing destination slot tensor for layer %d tensor '%s'",
+                __func__, il, ref.name.c_str()));
+        }
+        if (dst->data == nullptr) {
+            throw std::runtime_error(format("%s: destination slot tensor '%s' for layer %d tensor '%s' is not allocated",
+                __func__, ggml_get_name(dst), il, ref.name.c_str()));
+        }
+        if (dst->buffer == nullptr) {
+            throw std::runtime_error(format("%s: destination slot tensor '%s' for layer %d tensor '%s' has no backend buffer",
+                __func__, ggml_get_name(dst), il, ref.name.c_str()));
+        }
+        if (ref.file_idx >= pimpl->mappings.size()) {
+            throw std::runtime_error(format("%s: source file index %u is out of range for layer %d tensor '%s'",
+                __func__, ref.file_idx, il, ref.name.c_str()));
+        }
+
+        const size_t dst_nbytes = ggml_nbytes(dst);
+        if (ref.nbytes != dst_nbytes) {
+            throw std::runtime_error(format("%s: byte size mismatch for layer %d tensor '%s'; source %zu, destination %zu",
+                __func__, il, ref.name.c_str(), ref.nbytes, dst_nbytes));
+        }
+        if (dst->type != ref.type) {
+            throw std::runtime_error(format("%s: type mismatch for layer %d tensor '%s'; source %s, destination %s",
+                __func__, il, ref.name.c_str(), ggml_type_name(ref.type), ggml_type_name(dst->type)));
+        }
+        for (int idim = 0; idim < GGML_MAX_DIMS; ++idim) {
+            if (dst->ne[idim] != ref.ne[idim]) {
+                throw std::runtime_error(format("%s: shape mismatch for layer %d tensor '%s'; destination is %s",
+                    __func__, il, ref.name.c_str(), llama_format_tensor_shape(dst).c_str()));
+            }
+        }
+
+        const auto & mapping = pimpl->mappings.at(ref.file_idx);
+        if (ref.file_off + ref.nbytes < ref.file_off || ref.file_off + ref.nbytes > mapping->size()) {
+            throw std::runtime_error(format("%s: mmap source range is out of bounds for layer %d tensor '%s'",
+                __func__, il, ref.name.c_str()));
+        }
+
+        const uint8_t * src = (const uint8_t *) mapping->addr() + ref.file_off;
+        ggml_backend_tensor_set(dst, src, 0, ref.nbytes);
+    }
+}
+
+void llama_model::ensure_layer_resident(int il) const {
+    if (!pimpl->stream_layers) {
+        return;
+    }
+    if (!pimpl->stream) {
+        throw std::runtime_error(format("%s: streaming state is not initialized", __func__));
+    }
+    if (il < 0 || il >= (int) hparams.n_layer) {
+        throw std::runtime_error(format("%s: layer index %d is out of range", __func__, il));
+    }
+
+    int slot_idx = find_resident_slot(il);
+    if (slot_idx < 0) {
+        slot_idx = select_victim_slot();
+        auto & slot = pimpl->stream->slots[slot_idx];
+
+        load_layer_into_slot(il, slot_idx);
+        slot.resident_layer = il;
+    }
+
+    pimpl->stream->slots[slot_idx].last_used = ++pimpl->stream->use_counter;
+}
+
+const llama_layer & llama_model::get_stream_layer(int il) const {
+    ensure_layer_resident(il);
+
+    const int slot_idx = find_resident_slot(il);
+    if (slot_idx < 0) {
+        throw std::runtime_error(format("%s: layer %d is not resident", __func__, il));
+    }
+
+    return pimpl->stream->slots[slot_idx].layer;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -8569,6 +9011,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     std::unique_ptr<llm_graph_context> llm;
+
+    if (uses_streaming_layers()) {
+        throw std::runtime_error("stream_layers split graph execution is not wired yet");
+    }
 
     switch (arch) {
         case LLM_ARCH_LLAMA:
@@ -9088,6 +9534,41 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     return llm->res->get_gf();
 }
 
+ggml_cgraph * llama_model::build_stream_embedding_graph(const llm_graph_params & params) const {
+    GGML_ASSERT(uses_streaming_layers());
+    GGML_ASSERT(arch == LLM_ARCH_LLAMA);
+
+    auto llm = std::make_unique<llm_build_llama_stream_embedding>(*this, params);
+
+    llm->res->set_outputs();
+
+    return llm->res->get_gf();
+}
+
+ggml_cgraph * llama_model::build_stream_layer_graph(const llm_graph_params & params, int il) const {
+    GGML_ASSERT(uses_streaming_layers());
+    GGML_ASSERT(arch == LLM_ARCH_LLAMA);
+
+    ensure_layer_resident(il);
+
+    auto llm = std::make_unique<llm_build_llama_stream_layer>(*this, params, il);
+
+    llm->res->set_outputs();
+
+    return llm->res->get_gf();
+}
+
+ggml_cgraph * llama_model::build_stream_output_graph(const llm_graph_params & params) const {
+    GGML_ASSERT(uses_streaming_layers());
+    GGML_ASSERT(arch == LLM_ARCH_LLAMA);
+
+    auto llm = std::make_unique<llm_build_llama_stream_output>(*this, params);
+
+    llm->res->set_outputs();
+
+    return llm->res->get_gf();
+}
+
 
 //
 // interface implementation
@@ -9112,6 +9593,8 @@ llama_model_params llama_model_default_params() {
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
+        /*.stream_layers               =*/ false,
+        /*.stream_window               =*/ 1,
     };
 
     return result;

@@ -585,6 +585,7 @@ struct llama_model {
     void load_hparams(llama_model_loader & ml);
     void load_vocab  (llama_model_loader & ml);
     bool load_tensors(llama_model_loader & ml); // returns false if cancelled by progress_callback
+    void init_streaming_state(const llama_model_loader & ml);
 
     std::string arch_name() const;
     std::string type_name() const;
@@ -598,6 +599,13 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
+    bool uses_streaming_layers() const;
+    uint32_t stream_window() const;
+    int find_resident_slot(int il) const;
+    int select_victim_slot() const;
+    void load_layer_into_slot(int il, int slot_idx) const;
+    void ensure_layer_resident(int il) const;
+    const llama_layer & get_stream_layer(int il) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -625,6 +633,9 @@ struct llama_model {
 
     // TODO: move this to new llm_arch_model_i interface
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
+    ggml_cgraph * build_stream_embedding_graph(const llm_graph_params & params) const;
+    ggml_cgraph * build_stream_layer_graph(const llm_graph_params & params, int il) const;
+    ggml_cgraph * build_stream_output_graph(const llm_graph_params & params) const;
 
 private:
     llama_model_params params;

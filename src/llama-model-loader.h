@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <unordered_set>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -67,6 +68,7 @@ struct llama_model_loader {
     static const int TENSOR_DUPLICATED      = 1 << 1;
     static const int TENSOR_SKIP            = 1 << 2;
     static const int TENSOR_SKIP_IF_VIRTUAL = 1 << 3;
+    static const int TENSOR_STREAMING       = 1 << 4;
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -118,6 +120,7 @@ struct llama_model_loader {
     std::string first_tensor_moved_type_name;
     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
+    std::unordered_set<std::string> streaming_tensors;
 
     llama_model_loader(
         struct gguf_context * metadata,

@@ -575,6 +575,15 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
+    if (params.stream_layers) {
+        if (params.stream_window == 0) {
+            throw std::invalid_argument("error: --stream-window must be >= 1 when --stream-layers is enabled\n");
+        }
+        if (params.n_gpu_layers != 0) {
+            throw std::invalid_argument("error: --stream-layers requires --gpu-layers 0\n");
+        }
+    }
+
     // handle model and download
     if (!skip_model_download) {
         auto res = common_params_handle_model(params.model, params.hf_token, params.offline);
@@ -2351,6 +2360,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_N_GPU_LAYERS"));
+    add_opt(common_arg(
+        {"--stream-layers"},
+        "enable experimental CPU-only LLaMA layer streaming during inference",
+        [](common_params & params) {
+            params.stream_layers = true;
+        }
+    ).set_env("LLAMA_ARG_STREAM_LAYERS"));
+    add_opt(common_arg(
+        {"--stream-window"}, "N",
+        string_format("number of resident layer slots when --stream-layers is enabled (default: %u)", params.stream_window),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.stream_window = value;
+        }
+    ).set_env("LLAMA_ARG_STREAM_WINDOW"));
     add_opt(common_arg(
         {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
         "how to split the model across multiple GPUs, one of:\n"

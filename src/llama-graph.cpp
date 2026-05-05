@@ -97,6 +97,20 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_hidden::set_input(const llama_ubatch * ubatch) {
+    if (ubatch->embd) {
+        GGML_ASSERT(n_embd == hidden->ne[0]);
+
+        const int64_t n_tokens = ubatch->n_tokens;
+
+        ggml_backend_tensor_set(hidden, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(hidden));
+    }
+}
+
+bool llm_graph_input_hidden::can_reuse(const llm_graph_params & params) {
+    return hidden && hidden->ne[1] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1781,6 +1795,22 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
     // make sure the produced embeddings are immediately materialized in the ggml graph
     // ref: https://github.com/ggml-org/llama.cpp/pull/18599
     ggml_build_forward_expand(gf, cur);
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_hidden() const {
+    auto inp = std::make_unique<llm_graph_input_hidden>(hparams.n_embd);
+
+    auto & cur = inp->hidden;
+
+    cur = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, ubatch.n_tokens);
+    cb(cur, "inp_hidden", -1);
+    ggml_set_input(cur);
+
+    res->t_inp_embd = cur;
+
+    res->add_input(std::move(inp));
 
     return cur;
 }

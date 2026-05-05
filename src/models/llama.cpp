@@ -154,3 +154,126 @@ llm_build_llama<embed>::llm_build_llama(const llama_model & model, const llm_gra
 
 template struct llm_build_llama<false>;
 template struct llm_build_llama<true>;
+
+llm_build_llama_stream_embedding::llm_build_llama_stream_embedding(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+    ggml_tensor * cur = build_inp_embd(model.tok_embd);
+
+    res->t_embd = cur;
+
+    ggml_build_forward_expand(gf, cur);
+}
+
+llm_build_llama_stream_layer::llm_build_llama_stream_layer(const llama_model & model, const llm_graph_params & params, int il) : llm_graph_context(params) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    GGML_ASSERT(n_embd_head == n_rot);
+    GGML_ASSERT(il >= 0 && il < n_layer);
+
+    const llama_layer & layer = model.get_stream_layer(il);
+
+    if (layer.ffn_gate_inp != nullptr) {
+        throw std::runtime_error("streamed LLaMA layer graph does not support MoE layers");
+    }
+
+    ggml_tensor * cur;
+    ggml_tensor * inpL;
+
+    inpL = build_inp_hidden();
+
+    ggml_tensor * inp_pos = build_inp_pos();
+    llm_graph_input_attn_kv * inp_attn = build_attn_inp_kv();
+
+    const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+
+    ggml_tensor * inpSA = inpL;
+
+    cur = build_norm(inpL,
+            layer.attn_norm, NULL,
+            LLM_NORM_RMS, il);
+    cb(cur, "attn_norm", il);
+
+    {
+        ggml_tensor * rope_factors = model.get_rope_factors(cparams, il);
+
+        auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur,
+                n_embd_head, n_head, n_head_kv, il);
+
+        Qcur = ggml_rope_ext(
+                ctx0, Qcur, inp_pos, rope_factors,
+                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow
+                );
+
+        Kcur = ggml_rope_ext(
+                ctx0, Kcur, inp_pos, rope_factors,
+                n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow
+                );
+
+        cb(Qcur, "Qcur", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        if (hparams.use_kq_norm) {
+            Qcur = ggml_rms_norm(ctx0, Qcur, hparams.f_norm_rms_eps);
+            Kcur = ggml_rms_norm(ctx0, Kcur, hparams.f_norm_rms_eps);
+            cb(Qcur, "Qcur_normed", il);
+            cb(Kcur, "Kcur_normed", il);
+        }
+
+        cur = build_attn(inp_attn,
+                layer.wo, layer.wo_b, nullptr,
+                Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+        cb(cur, "attn_out", il);
+    }
+
+    ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+    cb(ffn_inp, "ffn_inp", il);
+
+    cur = build_norm(ffn_inp,
+            layer.ffn_norm, NULL,
+            LLM_NORM_RMS, il);
+    cb(cur, "ffn_norm", il);
+
+    cur = build_ffn(cur,
+            layer.ffn_up,   layer.ffn_up_b,   nullptr,
+            layer.ffn_gate, layer.ffn_gate_b, nullptr,
+            layer.ffn_down, layer.ffn_down_b, nullptr,
+            NULL,
+            LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cb(cur, "ffn_out", il);
+
+    cur = ggml_add(ctx0, cur, ffn_inp);
+    cb(cur, "ffn_out", il);
+
+    cur = build_cvec(cur, il);
+    cb(cur, "l_out", il);
+
+    res->t_embd = cur;
+
+    ggml_build_forward_expand(gf, cur);
+}
+
+llm_build_llama_stream_output::llm_build_llama_stream_output(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+    ggml_tensor * cur = build_inp_hidden();
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    if (inp_out_ids) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
+    cur = build_norm(cur,
+            model.output_norm, NULL,
+            LLM_NORM_RMS, -1);
+
+    cb(cur, "result_norm", -1);
+    res->t_embd = cur;
+
+    cur = build_lora_mm(model.output, cur);
+
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+
+    ggml_build_forward_expand(gf, cur);
+}

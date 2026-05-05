@@ -425,6 +425,80 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
+    if (model.uses_streaming_layers()) {
+        int n_splits_pp = -1;
+        int n_nodes_embd_pp = -1;
+        int n_nodes_layer_pp = -1;
+        int n_nodes_output_pp = -1;
+
+        {
+            auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 0);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming embedding graph buffers");
+            }
+            n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
+            n_nodes_embd_pp = ggml_graph_n_nodes(gf);
+        }
+        {
+            auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 1, 0);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming layer graph buffers");
+            }
+            n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
+            n_nodes_layer_pp = ggml_graph_n_nodes(gf);
+        }
+        {
+            auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 2);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming output graph buffers");
+            }
+            n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
+            n_nodes_output_pp = ggml_graph_n_nodes(gf);
+        }
+
+        // reserve token-generation shapes as well; the scheduler keeps the largest buffers needed.
+        {
+            auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 0);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming embedding tg graph buffers");
+            }
+            n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
+        }
+        {
+            auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 1, 0);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming layer tg graph buffers");
+            }
+            n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
+        }
+        {
+            auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 2);
+            if (!gf) {
+                throw std::runtime_error("failed to allocate streaming output tg graph buffers");
+            }
+            n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
+        }
+
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            ggml_backend_t             backend = backend_ptrs[i];
+            ggml_backend_buffer_type_t buft    = backend_buft[i];
+            if (!model.hparams.no_alloc) {
+                backend_buf_exp_size[i] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            }
+            if (backend_buf_exp_size[i] > 1) {
+                LLAMA_LOG_INFO("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
+                        ggml_backend_buft_name(buft),
+                        backend_buf_exp_size[i] / 1024.0 / 1024.0);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: stream graph nodes = embd %d, layer %d, output %d\n",
+                __func__, n_nodes_embd_pp, n_nodes_layer_pp, n_nodes_output_pp);
+        LLAMA_LOG_INFO("%s: stream graph splits = %d\n", __func__, n_splits_pp);
+        LLAMA_LOG_INFO("%s: graph reserve time = %.2f ms\n", __func__, (ggml_time_us() - t_start_us) / 1000.0);
+        return;
+    }
+
     // resolve automatic Flash Attention use
     if (cparams.auto_fa) {
         auto * gf = graph_reserve(1, n_seqs, n_outputs, mctx.get(), true);
@@ -1175,6 +1249,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (model.uses_streaming_layers()) {
+        if (gtype != LLM_GRAPH_TYPE_DECODER) {
+            LLAMA_LOG_ERROR("%s: stream_layers supports decoder graphs only\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        return process_streaming_ubatch(ubatch, mctx, ret);
+    }
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
 
@@ -1232,6 +1316,116 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+llm_graph_result * llama_context::process_streaming_ubatch(const llama_ubatch & ubatch, llama_memory_context_i * mctx, ggml_status & ret) {
+    GGML_ASSERT(model.uses_streaming_layers());
+    GGML_ASSERT(model.arch == LLM_ARCH_LLAMA);
+
+    const uint32_t n_tokens = ubatch.n_tokens;
+    const uint32_t n_embd   = model.hparams.n_embd;
+
+    std::vector<float> hidden(n_tokens*n_embd);
+
+    auto run_graph = [&](llm_graph_result * res, const llama_ubatch & graph_ubatch, int stream_stage, int il) -> bool {
+        res->reset();
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        const auto gparams = graph_params(res, graph_ubatch, mctx, LLM_GRAPH_TYPE_DECODER);
+
+        ggml_cgraph * gf = nullptr;
+        switch (stream_stage) {
+            case 0:
+                gf = model.build_stream_embedding_graph(gparams);
+                break;
+            case 1:
+                gf = model.build_stream_layer_graph(gparams, il);
+                break;
+            case 2:
+                gf = model.build_stream_output_graph(gparams);
+                break;
+            default:
+                GGML_ABORT("invalid stream graph stage");
+        }
+
+        if (!gf) {
+            LLAMA_LOG_ERROR("%s: failed to initialize stream graph stage %d\n", __func__, stream_stage);
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate stream graph stage %d\n", __func__, stream_stage);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return false;
+        }
+
+        res->set_inputs(&graph_ubatch);
+
+        const auto status = graph_compute(res->get_gf(), graph_ubatch.n_tokens > 1);
+        if (status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: failed to compute stream graph stage %d, compute status: %d\n", __func__, stream_stage, status);
+            ret = status;
+            return false;
+        }
+
+        ggml_backend_sched_synchronize(sched.get());
+
+        return true;
+    };
+
+    auto copy_hidden = [&](llm_graph_result * res) -> bool {
+        ggml_tensor * t_hidden = res->get_embd();
+        if (t_hidden == nullptr) {
+            LLAMA_LOG_ERROR("%s: stream graph did not produce hidden state\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        const size_t nbytes = hidden.size()*sizeof(float);
+        if (ggml_nbytes(t_hidden) != nbytes) {
+            LLAMA_LOG_ERROR("%s: stream hidden byte size mismatch; expected %zu, got %zu\n",
+                    __func__, nbytes, ggml_nbytes(t_hidden));
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        ggml_backend_tensor_get(t_hidden, hidden.data(), 0, nbytes);
+
+        return true;
+    };
+
+    auto make_hidden_ubatch = [&]() {
+        llama_ubatch hidden_ubatch = ubatch;
+        hidden_ubatch.token = nullptr;
+        hidden_ubatch.embd  = hidden.data();
+        return hidden_ubatch;
+    };
+
+    llm_graph_result tmp_res(gf_res_prev->get_max_nodes());
+
+    if (!run_graph(&tmp_res, ubatch, 0, -1) || !copy_hidden(&tmp_res)) {
+        return nullptr;
+    }
+
+    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
+        llama_ubatch hidden_ubatch = make_hidden_ubatch();
+        if (!run_graph(&tmp_res, hidden_ubatch, 1, il) || !copy_hidden(&tmp_res)) {
+            return nullptr;
+        }
+    }
+
+    auto * res = gf_res_prev.get();
+    llama_ubatch hidden_ubatch = make_hidden_ubatch();
+    if (!run_graph(res, hidden_ubatch, 2, -1)) {
         return nullptr;
     }
 
@@ -2139,6 +2333,76 @@ ggml_cgraph * llama_context::graph_reserve(
     } else if (!ggml_backend_sched_reserve(sched.get(), gf)) {
         GGML_ASSERT(!sizes);
         LLAMA_LOG_ERROR("%s: failed to allocate compute buffers\n", __func__);
+        return nullptr;
+    }
+
+    return gf;
+}
+
+ggml_cgraph * llama_context::graph_stream_reserve(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, int stream_stage, int il) {
+    LLAMA_LOG_DEBUG("%s: reserving stream graph stage %d for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n",
+            __func__, stream_stage, n_tokens, n_seqs, n_outputs);
+    GGML_ASSERT(model.uses_streaming_layers());
+    GGML_ASSERT(n_outputs >= 1);
+
+    if (n_tokens % n_seqs != 0) {
+        n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs;
+        n_outputs = std::max(n_outputs, n_tokens);
+
+        LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n",
+                __func__, n_tokens, n_seqs, n_outputs);
+    }
+
+    ggml_backend_sched_reset(sched.get());
+    gf_res_prev->reset();
+
+    const auto save_n_outputs = this->n_outputs;
+    this->n_outputs = n_outputs;
+
+    llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+    llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
+
+    std::vector<llama_seq_id> seq_ids(n_seqs);
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        seq_ids[i] = i;
+        ubatch.n_seq_id[i] = 1;
+        ubatch.seq_id[i] = &seq_ids[i];
+        ubatch.output[i] = true;
+    }
+
+    std::vector<float> hidden;
+    if (stream_stage != 0) {
+        hidden.resize((size_t) n_tokens*model.hparams.n_embd);
+        ubatch.token = nullptr;
+        ubatch.embd  = hidden.data();
+    }
+
+    auto * res = gf_res_reserve.get();
+
+    const auto gparams = graph_params(res, ubatch, mctx, LLM_GRAPH_TYPE_DECODER);
+
+    res->reset();
+
+    ggml_cgraph * gf = nullptr;
+    switch (stream_stage) {
+        case 0:
+            gf = model.build_stream_embedding_graph(gparams);
+            break;
+        case 1:
+            gf = model.build_stream_layer_graph(gparams, il);
+            break;
+        case 2:
+            gf = model.build_stream_output_graph(gparams);
+            break;
+        default:
+            GGML_ABORT("invalid stream graph stage");
+    }
+
+    this->n_outputs = save_n_outputs;
+
+    if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate streaming compute buffers for stage %d\n", __func__, stream_stage);
         return nullptr;
     }
 
