@@ -525,6 +525,7 @@ struct common_params {
     bool use_direct_io     = false; // read from disk without buffering
     bool use_mlock         = false; // use mlock to keep model in memory
     bool stream_layers     = false; // enable experimental CPU-only layer streaming
+    bool split_layer_graph = false; // enable experimental CPU-only split-per-layer graph execution
     uint32_t stream_window = 1;     // number of resident layer slots for layer streaming
     bool verbose_prompt    = false; // print prompt tokens before generation
     bool display_prompt    = true;  // print prompt before generation

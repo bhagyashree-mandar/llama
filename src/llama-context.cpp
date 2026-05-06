@@ -425,16 +425,17 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
-    if (model.uses_streaming_layers()) {
+    if (model.uses_streaming_layers() || model.uses_split_layer_graph()) {
         int n_splits_pp = -1;
         int n_nodes_embd_pp = -1;
         int n_nodes_layer_pp = -1;
         int n_nodes_output_pp = -1;
+        const char * graph_mode = model.uses_streaming_layers() ? "stream" : "split";
 
         {
             auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 0);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming embedding graph buffers");
+                throw std::runtime_error(format("failed to allocate %s embedding graph buffers", graph_mode));
             }
             n_splits_pp = ggml_backend_sched_get_n_splits(sched.get());
             n_nodes_embd_pp = ggml_graph_n_nodes(gf);
@@ -442,7 +443,7 @@ void llama_context::sched_reserve() {
         {
             auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 1, 0);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming layer graph buffers");
+                throw std::runtime_error(format("failed to allocate %s layer graph buffers", graph_mode));
             }
             n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
             n_nodes_layer_pp = ggml_graph_n_nodes(gf);
@@ -450,7 +451,7 @@ void llama_context::sched_reserve() {
         {
             auto * gf = graph_stream_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), 2);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming output graph buffers");
+                throw std::runtime_error(format("failed to allocate %s output graph buffers", graph_mode));
             }
             n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
             n_nodes_output_pp = ggml_graph_n_nodes(gf);
@@ -460,21 +461,21 @@ void llama_context::sched_reserve() {
         {
             auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 0);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming embedding tg graph buffers");
+                throw std::runtime_error(format("failed to allocate %s embedding tg graph buffers", graph_mode));
             }
             n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
         }
         {
             auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 1, 0);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming layer tg graph buffers");
+                throw std::runtime_error(format("failed to allocate %s layer tg graph buffers", graph_mode));
             }
             n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
         }
         {
             auto * gf = graph_stream_reserve(n_seqs, n_seqs, n_seqs, mctx.get(), 2);
             if (!gf) {
-                throw std::runtime_error("failed to allocate streaming output tg graph buffers");
+                throw std::runtime_error(format("failed to allocate %s output tg graph buffers", graph_mode));
             }
             n_splits_pp = std::max(n_splits_pp, ggml_backend_sched_get_n_splits(sched.get()));
         }
@@ -492,9 +493,9 @@ void llama_context::sched_reserve() {
             }
         }
 
-        LLAMA_LOG_INFO("%s: stream graph nodes = embd %d, layer %d, output %d\n",
-                __func__, n_nodes_embd_pp, n_nodes_layer_pp, n_nodes_output_pp);
-        LLAMA_LOG_INFO("%s: stream graph splits = %d\n", __func__, n_splits_pp);
+        LLAMA_LOG_INFO("%s: %s graph nodes = embd %d, layer %d, output %d\n",
+                __func__, graph_mode, n_nodes_embd_pp, n_nodes_layer_pp, n_nodes_output_pp);
+        LLAMA_LOG_INFO("%s: %s graph splits = %d\n", __func__, graph_mode, n_splits_pp);
         LLAMA_LOG_INFO("%s: graph reserve time = %.2f ms\n", __func__, (ggml_time_us() - t_start_us) / 1000.0);
         return;
     }
@@ -1243,6 +1244,11 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (model.uses_split_layer_graph()) {
+        LLAMA_LOG_INFO("%s: enter split_layer_graph path, gtype = %d, n_tokens = %u, n_outputs = %d\n",
+                __func__, (int) gtype, ubatch.n_tokens, n_outputs);
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1257,6 +1263,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         return process_streaming_ubatch(ubatch, mctx, ret);
+    }
+
+    if (model.uses_split_layer_graph()) {
+        if (gtype != LLM_GRAPH_TYPE_DECODER) {
+            LLAMA_LOG_ERROR("%s: split_layer_graph supports decoder graphs only\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+
+        return process_split_layer_ubatch(ubatch, mctx, ret);
     }
 
     auto * res = gf_res_prev.get();
@@ -1430,6 +1446,152 @@ llm_graph_result * llama_context::process_streaming_ubatch(const llama_ubatch & 
     }
 
     ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch & ubatch, llama_memory_context_i * mctx, ggml_status & ret) {
+    GGML_ASSERT(model.uses_split_layer_graph());
+    GGML_ASSERT(model.arch == LLM_ARCH_LLAMA);
+
+    const uint32_t n_tokens = ubatch.n_tokens;
+    const uint32_t n_embd   = model.hparams.n_embd;
+
+    LLAMA_LOG_INFO("%s: begin split-layer ubatch, n_tokens = %u, n_embd = %u, n_layer = %u\n",
+            __func__, n_tokens, n_embd, model.hparams.n_layer);
+
+    std::vector<float> hidden(n_tokens*n_embd);
+
+    auto split_stage_name = [](int split_stage) {
+        switch (split_stage) {
+            case 0: return "embedding";
+            case 1: return "layer";
+            case 2: return "output";
+            default: return "unknown";
+        }
+    };
+
+    auto run_graph = [&](llm_graph_result * res, const llama_ubatch & graph_ubatch, int split_stage, int il) -> bool {
+        const std::string stage_desc = split_stage == 1 ? format("layer %d", il) : split_stage_name(split_stage);
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: reset scheduler and build graph, n_tokens = %u\n",
+                stage_desc.c_str(), graph_ubatch.n_tokens);
+
+        res->reset();
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        const auto gparams = graph_params(res, graph_ubatch, mctx, LLM_GRAPH_TYPE_DECODER);
+
+        ggml_cgraph * gf = nullptr;
+        switch (split_stage) {
+            case 0:
+                gf = model.build_stream_embedding_graph(gparams);
+                break;
+            case 1:
+                gf = model.build_split_layer_graph(gparams, il);
+                break;
+            case 2:
+                gf = model.build_stream_output_graph(gparams);
+                break;
+            default:
+                GGML_ABORT("invalid split graph stage");
+        }
+
+        if (!gf) {
+            LLAMA_LOG_ERROR("%s: failed to initialize split graph stage %d\n", __func__, split_stage);
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: graph built, nodes = %d\n",
+                stage_desc.c_str(), ggml_graph_n_nodes(gf));
+
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_ERROR("%s: failed to allocate split graph stage %d\n", __func__, split_stage);
+            ret = GGML_STATUS_ALLOC_FAILED;
+            return false;
+        }
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: graph allocated, setting inputs\n",
+                stage_desc.c_str());
+
+        res->set_inputs(&graph_ubatch);
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: compute start\n",
+                stage_desc.c_str());
+
+        const auto status = graph_compute(res->get_gf(), graph_ubatch.n_tokens > 1);
+        if (status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: failed to compute split graph stage %d, compute status: %d\n", __func__, split_stage, status);
+            ret = status;
+            return false;
+        }
+
+        ggml_backend_sched_synchronize(sched.get());
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: compute done and synchronized\n",
+                stage_desc.c_str());
+
+        return true;
+    };
+
+    auto copy_hidden = [&](llm_graph_result * res) -> bool {
+        ggml_tensor * t_hidden = res->get_embd();
+        if (t_hidden == nullptr) {
+            LLAMA_LOG_ERROR("%s: split graph did not produce hidden state\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        const size_t nbytes = hidden.size()*sizeof(float);
+        if (ggml_nbytes(t_hidden) != nbytes) {
+            LLAMA_LOG_ERROR("%s: split hidden byte size mismatch; expected %zu, got %zu\n",
+                    __func__, nbytes, ggml_nbytes(t_hidden));
+            ret = GGML_STATUS_FAILED;
+            return false;
+        }
+
+        ggml_backend_tensor_get(t_hidden, hidden.data(), 0, nbytes);
+
+        LLAMA_LOG_INFO("process_split_layer_ubatch: copied hidden state, bytes = %zu\n", nbytes);
+
+        return true;
+    };
+
+    auto make_hidden_ubatch = [&]() {
+        llama_ubatch hidden_ubatch = ubatch;
+        hidden_ubatch.token = nullptr;
+        hidden_ubatch.embd  = hidden.data();
+        return hidden_ubatch;
+    };
+
+    llm_graph_result tmp_res(gf_res_prev->get_max_nodes());
+
+    LLAMA_LOG_INFO("%s: running embedding graph\n", __func__);
+    if (!run_graph(&tmp_res, ubatch, 0, -1) || !copy_hidden(&tmp_res)) {
+        return nullptr;
+    }
+
+    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
+        LLAMA_LOG_INFO("%s: running layer %d/%u graph\n", __func__, il, model.hparams.n_layer);
+        llama_ubatch hidden_ubatch = make_hidden_ubatch();
+        if (!run_graph(&tmp_res, hidden_ubatch, 1, il) || !copy_hidden(&tmp_res)) {
+            return nullptr;
+        }
+    }
+
+    auto * res = gf_res_prev.get();
+    llama_ubatch hidden_ubatch = make_hidden_ubatch();
+    LLAMA_LOG_INFO("%s: running output graph\n", __func__);
+    if (!run_graph(res, hidden_ubatch, 2, -1)) {
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+
+    LLAMA_LOG_INFO("%s: end split-layer ubatch\n", __func__);
 
     return res;
 }
@@ -1727,6 +1889,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 int llama_context::decode(const llama_batch & batch_inp) {
     GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
 
+    if (model.uses_split_layer_graph()) {
+        LLAMA_LOG_INFO("%s: enter split_layer_graph decode, n_tokens = %d\n", __func__, batch_inp.n_tokens);
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -1883,6 +2049,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         ggml_status status;
+        if (model.uses_split_layer_graph()) {
+            LLAMA_LOG_INFO("%s: calling process_ubatch for split_layer_graph, ubatch n_tokens = %u, n_outputs = %d\n",
+                    __func__, ubatch.n_tokens, n_outputs);
+        }
         const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
 
         if (!res) {
@@ -2341,10 +2511,16 @@ ggml_cgraph * llama_context::graph_reserve(
 
 ggml_cgraph * llama_context::graph_stream_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, int stream_stage, int il) {
-    LLAMA_LOG_DEBUG("%s: reserving stream graph stage %d for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n",
-            __func__, stream_stage, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(model.uses_streaming_layers());
+    GGML_ASSERT(model.uses_streaming_layers() || model.uses_split_layer_graph());
     GGML_ASSERT(n_outputs >= 1);
+
+    const char * graph_mode = model.uses_streaming_layers() ? "stream" : "split";
+    const char * stage_name = stream_stage == 0 ? "embedding" : stream_stage == 1 ? "layer" : stream_stage == 2 ? "output" : "unknown";
+    const std::string stage_desc = stream_stage == 1 ? format("%s %d", stage_name, il) : stage_name;
+
+    LLAMA_LOG_DEBUG("%s: reserving %s graph stage %d (%s) for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n",
+            __func__, graph_mode, stream_stage, stage_desc.c_str(),
+            n_tokens, n_seqs, n_outputs);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs;
@@ -2390,7 +2566,7 @@ ggml_cgraph * llama_context::graph_stream_reserve(
             gf = model.build_stream_embedding_graph(gparams);
             break;
         case 1:
-            gf = model.build_stream_layer_graph(gparams, il);
+            gf = model.uses_streaming_layers() ? model.build_stream_layer_graph(gparams, il) : model.build_split_layer_graph(gparams, il);
             break;
         case 2:
             gf = model.build_stream_output_graph(gparams);

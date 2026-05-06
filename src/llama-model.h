@@ -600,6 +600,7 @@ struct llama_model {
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
     bool uses_streaming_layers() const;
+    bool uses_split_layer_graph() const;
     uint32_t stream_window() const;
     int find_resident_slot(int il) const;
     int select_victim_slot() const;
@@ -636,6 +637,7 @@ struct llama_model {
     ggml_cgraph * build_stream_embedding_graph(const llm_graph_params & params) const;
     ggml_cgraph * build_stream_layer_graph(const llm_graph_params & params, int il) const;
     ggml_cgraph * build_stream_output_graph(const llm_graph_params & params) const;
+    ggml_cgraph * build_split_layer_graph(const llm_graph_params & params, int il) const;
 
 private:
     llama_model_params params;

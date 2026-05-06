@@ -415,6 +415,10 @@ struct llm_build_llama_stream_layer : public llm_graph_context {
     llm_build_llama_stream_layer(const llama_model & model, const llm_graph_params & params, int il);
 };
 
+struct llm_build_llama_split_layer : public llm_graph_context {
+    llm_build_llama_split_layer(const llama_model & model, const llm_graph_params & params, int il);
+};
+
 struct llm_build_llama_stream_output : public llm_graph_context {
     llm_build_llama_stream_output(const llama_model & model, const llm_graph_params & params);
 };

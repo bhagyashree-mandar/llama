@@ -7,7 +7,7 @@
 
 static void print_usage(int, char ** argv) {
     printf("\nexample usage:\n");
-    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [prompt]\n", argv[0]);
+    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [--split-layer-graph] [prompt]\n", argv[0]);
     printf("\n");
 }
 
@@ -22,6 +22,8 @@ int main(int argc, char ** argv) {
     int ngl = 99;
     // number of tokens to predict
     int n_predict = 32;
+    // experimental CPU-only split-per-layer graph execution
+    bool split_layer_graph = false;
 
     // parse command line arguments
 
@@ -59,6 +61,8 @@ int main(int argc, char ** argv) {
                     print_usage(argc, argv);
                     return 1;
                 }
+            } else if (strcmp(argv[i], "--split-layer-graph") == 0) {
+                split_layer_graph = true;
             } else {
                 // prompt starts here
                 break;
@@ -85,6 +89,12 @@ int main(int argc, char ** argv) {
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = ngl;
+    model_params.split_layer_graph = split_layer_graph;
+    if (split_layer_graph) {
+        static ggml_backend_dev_t no_devices[] = { nullptr };
+        model_params.devices = no_devices;
+        model_params.n_gpu_layers = 0;
+    }
 
     llama_model * model = llama_model_load_from_file(model_path.c_str(), model_params);
 

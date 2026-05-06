@@ -121,6 +121,11 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
+    llm_graph_result * process_split_layer_ubatch(
+                const llama_ubatch & ubatch,
+            llama_memory_context_i * mctx,
+                       ggml_status & ret);
+
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
 

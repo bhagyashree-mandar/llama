@@ -320,6 +320,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool stream_layers;   // [EXPERIMENTAL] CPU-only LLaMA layer streaming during inference
+        bool split_layer_graph; // [EXPERIMENTAL] CPU-only LLaMA split-per-layer graph execution
         uint32_t stream_window; // number of resident layer slots when stream_layers is enabled
     };
 

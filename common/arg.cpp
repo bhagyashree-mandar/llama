@@ -583,6 +583,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             throw std::invalid_argument("error: --stream-layers requires --gpu-layers 0\n");
         }
     }
+    if (params.split_layer_graph) {
+        if (params.n_gpu_layers != 0) {
+            throw std::invalid_argument("error: --split-layer-graph requires --gpu-layers 0\n");
+        }
+        if (params.stream_layers) {
+            throw std::invalid_argument("error: --split-layer-graph cannot be used with --stream-layers\n");
+        }
+    }
 
     // handle model and download
     if (!skip_model_download) {
@@ -2377,6 +2385,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.stream_window = value;
         }
     ).set_env("LLAMA_ARG_STREAM_WINDOW"));
+    add_opt(common_arg(
+        {"--split-layer-graph"},
+        "enable experimental CPU-only LLaMA split-per-layer graph execution using resident weights",
+        [](common_params & params) {
+            params.split_layer_graph = true;
+        }
+    ).set_env("LLAMA_ARG_SPLIT_LAYER_GRAPH"));
     add_opt(common_arg(
         {"-sm", "--split-mode"}, "{none,layer,row,tensor}",
         "how to split the model across multiple GPUs, one of:\n"

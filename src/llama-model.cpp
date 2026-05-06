@@ -704,6 +704,7 @@ struct llama_model::impl {
 
     bool has_tensor_overrides;
     bool stream_layers = false;
+    bool split_layer_graph = false;
     uint32_t stream_window = 1;
     std::unique_ptr<stream_state> stream;
 };
@@ -3020,6 +3021,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & use_mlock    = params.use_mlock;
     const auto & tensor_split = params.tensor_split;
     const bool stream_layers  = params.stream_layers;
+    const bool split_layer_graph = params.split_layer_graph;
 
     const int n_layer      = hparams.n_layer;
     const int n_gpu_layers = this->n_gpu_layers();
@@ -3043,8 +3045,20 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error("stream_layers currently requires mmap");
         }
     }
+    if (split_layer_graph) {
+        if (arch != LLM_ARCH_LLAMA) {
+            throw std::runtime_error("split_layer_graph currently supports only LLM_ARCH_LLAMA");
+        }
+        if (n_gpu_layers != 0) {
+            throw std::runtime_error("split_layer_graph currently supports CPU-only execution; set n_gpu_layers = 0");
+        }
+        if (stream_layers) {
+            throw std::runtime_error("split_layer_graph cannot be used with stream_layers");
+        }
+    }
 
     pimpl->stream_layers = stream_layers;
+    pimpl->split_layer_graph = split_layer_graph;
     pimpl->stream_window = params.stream_window;
 
     // build a list of buffer types for the CPU and GPU devices
@@ -8351,6 +8365,10 @@ bool llama_model::uses_streaming_layers() const {
     return pimpl->stream_layers;
 }
 
+bool llama_model::uses_split_layer_graph() const {
+    return pimpl->split_layer_graph;
+}
+
 uint32_t llama_model::stream_window() const {
     return pimpl->stream_window;
 }
@@ -9535,7 +9553,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 }
 
 ggml_cgraph * llama_model::build_stream_embedding_graph(const llm_graph_params & params) const {
-    GGML_ASSERT(uses_streaming_layers());
+    GGML_ASSERT(uses_streaming_layers() || uses_split_layer_graph());
     GGML_ASSERT(arch == LLM_ARCH_LLAMA);
 
     auto llm = std::make_unique<llm_build_llama_stream_embedding>(*this, params);
@@ -9558,8 +9576,24 @@ ggml_cgraph * llama_model::build_stream_layer_graph(const llm_graph_params & par
     return llm->res->get_gf();
 }
 
+ggml_cgraph * llama_model::build_split_layer_graph(const llm_graph_params & params, int il) const {
+    GGML_ASSERT(uses_split_layer_graph());
+    GGML_ASSERT(arch == LLM_ARCH_LLAMA);
+
+    LLAMA_LOG_INFO("%s: building resident split graph for layer %d\n", __func__, il);
+
+    auto llm = std::make_unique<llm_build_llama_split_layer>(*this, params, il);
+
+    llm->res->set_outputs();
+
+    LLAMA_LOG_INFO("%s: finished resident split graph for layer %d, nodes = %d\n",
+            __func__, il, ggml_graph_n_nodes(llm->res->get_gf()));
+
+    return llm->res->get_gf();
+}
+
 ggml_cgraph * llama_model::build_stream_output_graph(const llm_graph_params & params) const {
-    GGML_ASSERT(uses_streaming_layers());
+    GGML_ASSERT(uses_streaming_layers() || uses_split_layer_graph());
     GGML_ASSERT(arch == LLM_ARCH_LLAMA);
 
     auto llm = std::make_unique<llm_build_llama_stream_output>(*this, params);
@@ -9594,6 +9628,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.stream_layers               =*/ false,
+        /*.split_layer_graph           =*/ false,
         /*.stream_window               =*/ 1,
     };
 
