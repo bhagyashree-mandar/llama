@@ -663,8 +663,14 @@ struct llama_model::impl {
     };
 
     struct stream_state {
+        enum class source_kind {
+            mmap_copy,
+            file_read,
+        };
+
         uint32_t window = 1;
         uint64_t use_counter = 0;
+        source_kind source = source_kind::mmap_copy;
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buffer;
         std::vector<stream_slot> slots;
@@ -682,6 +688,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    llama_files  stream_files;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -3040,9 +3047,6 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
         if (params.stream_window == 0) {
             throw std::runtime_error("stream_window must be >= 1 when stream_layers is enabled");
-        }
-        if (!ml.use_mmap) {
-            throw std::runtime_error("stream_layers currently requires mmap");
         }
     }
     if (split_layer_graph) {
@@ -8137,6 +8141,12 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
+    if (pimpl->stream_layers && !ml.use_mmap) {
+        pimpl->stream_files.reserve(ml.files.size());
+        for (auto & file : ml.files) {
+            pimpl->stream_files.emplace_back(std::move(file));
+        }
+    }
 
     return true;
 }
@@ -8261,6 +8271,9 @@ void llama_model::init_streaming_state(const llama_model_loader & ml) {
 
     auto stream = std::make_unique<impl::stream_state>();
     stream->window = params.stream_window;
+    stream->source = ml.use_mmap
+        ? impl::stream_state::source_kind::mmap_copy
+        : impl::stream_state::source_kind::file_read;
     stream->layer_weights.resize(hparams.n_layer);
     for (uint32_t il = 0; il < hparams.n_layer; ++il) {
         auto & layer_weights = stream->layer_weights[il];
@@ -8318,6 +8331,8 @@ void llama_model::init_streaming_state(const llama_model_loader & ml) {
         }
     }
 
+    LLAMA_LOG_INFO("%s: stream source = %s\n", __func__,
+            stream->source == impl::stream_state::source_kind::mmap_copy ? "mmap-copy" : "file-read");
     LLAMA_LOG_INFO("%s: stream_window = %u\n", __func__, stream->window);
     LLAMA_LOG_INFO("%s: %12s streaming layer pool size = %8.2f MiB\n",
             __func__, ggml_backend_buffer_name(stream->buffer.get()), ggml_backend_buffer_get_size(stream->buffer.get()) / 1024.0 / 1024.0);
@@ -8415,10 +8430,6 @@ void llama_model::load_layer_into_slot(int il, int slot_idx) const {
     if (slot_idx < 0 || slot_idx >= (int) pimpl->stream->slots.size()) {
         throw std::runtime_error(format("%s: slot index %d is out of range", __func__, slot_idx));
     }
-    if (pimpl->mappings.empty()) {
-        throw std::runtime_error(format("%s: mmap sources are not available", __func__));
-    }
-
     const auto & weights = pimpl->stream->layer_weights.at(il);
     const auto & layer   = pimpl->stream->slots.at(slot_idx).layer;
 
@@ -8495,11 +8506,6 @@ void llama_model::load_layer_into_slot(int il, int slot_idx) const {
             throw std::runtime_error(format("%s: destination slot tensor '%s' for layer %d tensor '%s' has no backend buffer",
                 __func__, ggml_get_name(dst), il, ref.name.c_str()));
         }
-        if (ref.file_idx >= pimpl->mappings.size()) {
-            throw std::runtime_error(format("%s: source file index %u is out of range for layer %d tensor '%s'",
-                __func__, ref.file_idx, il, ref.name.c_str()));
-        }
-
         const size_t dst_nbytes = ggml_nbytes(dst);
         if (ref.nbytes != dst_nbytes) {
             throw std::runtime_error(format("%s: byte size mismatch for layer %d tensor '%s'; source %zu, destination %zu",
@@ -8516,14 +8522,48 @@ void llama_model::load_layer_into_slot(int il, int slot_idx) const {
             }
         }
 
-        const auto & mapping = pimpl->mappings.at(ref.file_idx);
-        if (ref.file_off + ref.nbytes < ref.file_off || ref.file_off + ref.nbytes > mapping->size()) {
-            throw std::runtime_error(format("%s: mmap source range is out of bounds for layer %d tensor '%s'",
-                __func__, il, ref.name.c_str()));
-        }
+        switch (pimpl->stream->source) {
+            case impl::stream_state::source_kind::mmap_copy: {
+                if (ref.file_idx >= pimpl->mappings.size()) {
+                    throw std::runtime_error(format("%s: mmap source file index %u is out of range for layer %d tensor '%s'",
+                        __func__, ref.file_idx, il, ref.name.c_str()));
+                }
 
-        const uint8_t * src = (const uint8_t *) mapping->addr() + ref.file_off;
-        ggml_backend_tensor_set(dst, src, 0, ref.nbytes);
+                const auto & mapping = pimpl->mappings.at(ref.file_idx);
+                if (ref.file_off + ref.nbytes < ref.file_off || ref.file_off + ref.nbytes > mapping->size()) {
+                    throw std::runtime_error(format("%s: mmap source range is out of bounds for layer %d tensor '%s'",
+                        __func__, il, ref.name.c_str()));
+                }
+
+                const uint8_t * src = (const uint8_t *) mapping->addr() + ref.file_off;
+                ggml_backend_tensor_set(dst, src, 0, ref.nbytes);
+            } break;
+            case impl::stream_state::source_kind::file_read: {
+                if (ref.file_idx >= pimpl->stream_files.size()) {
+                    throw std::runtime_error(format("%s: file-read source file index %u is out of range for layer %d tensor '%s'",
+                        __func__, ref.file_idx, il, ref.name.c_str()));
+                }
+
+                auto & file = pimpl->stream_files.at(ref.file_idx);
+                if (file == nullptr) {
+                    throw std::runtime_error(format("%s: file-read source file %u is unavailable for layer %d tensor '%s'",
+                        __func__, ref.file_idx, il, ref.name.c_str()));
+                }
+                if (ref.file_off + ref.nbytes < ref.file_off || ref.file_off + ref.nbytes > file->size()) {
+                    throw std::runtime_error(format("%s: file-read source range is out of bounds for layer %d tensor '%s'",
+                        __func__, il, ref.name.c_str()));
+                }
+
+                file->seek(ref.file_off, SEEK_SET);
+                if (ggml_backend_buffer_is_host(dst->buffer)) {
+                    file->read_raw(dst->data, ref.nbytes);
+                } else {
+                    std::vector<uint8_t> read_buf(ref.nbytes);
+                    file->read_raw(read_buf.data(), ref.nbytes);
+                    ggml_backend_tensor_set(dst, read_buf.data(), 0, ref.nbytes);
+                }
+            } break;
+        }
     }
 }
 
@@ -9580,14 +9620,9 @@ ggml_cgraph * llama_model::build_split_layer_graph(const llm_graph_params & para
     GGML_ASSERT(uses_split_layer_graph());
     GGML_ASSERT(arch == LLM_ARCH_LLAMA);
 
-    LLAMA_LOG_INFO("%s: building resident split graph for layer %d\n", __func__, il);
-
     auto llm = std::make_unique<llm_build_llama_split_layer>(*this, params, il);
 
     llm->res->set_outputs();
-
-    LLAMA_LOG_INFO("%s: finished resident split graph for layer %d, nodes = %d\n",
-            __func__, il, ggml_graph_n_nodes(llm->res->get_gf()));
 
     return llm->res->get_gf();
 }

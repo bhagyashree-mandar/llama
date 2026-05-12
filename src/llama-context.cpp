@@ -1244,11 +1244,6 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (model.uses_split_layer_graph()) {
-        LLAMA_LOG_INFO("%s: enter split_layer_graph path, gtype = %d, n_tokens = %u, n_outputs = %d\n",
-                __func__, (int) gtype, ubatch.n_tokens, n_outputs);
-    }
-
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1456,9 +1451,10 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
 
     const uint32_t n_tokens = ubatch.n_tokens;
     const uint32_t n_embd   = model.hparams.n_embd;
-
-    LLAMA_LOG_INFO("%s: begin split-layer ubatch, n_tokens = %u, n_embd = %u, n_layer = %u\n",
-            __func__, n_tokens, n_embd, model.hparams.n_layer);
+    const bool verify_hidden_handoff = []() {
+        const char * env = getenv("LLAMA_SPLIT_VERIFY_HIDDEN_HANDOFF");
+        return env != nullptr && atoi(env) != 0;
+    }();
 
     std::vector<float> hidden(n_tokens*n_embd);
 
@@ -1473,9 +1469,6 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
 
     auto run_graph = [&](llm_graph_result * res, const llama_ubatch & graph_ubatch, int split_stage, int il) -> bool {
         const std::string stage_desc = split_stage == 1 ? format("layer %d", il) : split_stage_name(split_stage);
-
-        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: reset scheduler and build graph, n_tokens = %u\n",
-                stage_desc.c_str(), graph_ubatch.n_tokens);
 
         res->reset();
 
@@ -1505,22 +1498,47 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
             return false;
         }
 
-        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: graph built, nodes = %d\n",
-                stage_desc.c_str(), ggml_graph_n_nodes(gf));
-
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate split graph stage %d\n", __func__, split_stage);
             ret = GGML_STATUS_ALLOC_FAILED;
             return false;
         }
 
-        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: graph allocated, setting inputs\n",
-                stage_desc.c_str());
-
         res->set_inputs(&graph_ubatch);
 
-        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: compute start\n",
-                stage_desc.c_str());
+        if (verify_hidden_handoff && graph_ubatch.embd != nullptr) {
+            ggml_tensor * t_inp_hidden = res->get_inp_embd();
+            if (t_inp_hidden == nullptr) {
+                LLAMA_LOG_ERROR("%s: stage %s did not expose hidden input tensor for verification\n",
+                        __func__, stage_desc.c_str());
+                ret = GGML_STATUS_FAILED;
+                return false;
+            }
+
+            const size_t nbytes = graph_ubatch.n_tokens*n_embd*sizeof(float);
+            if (ggml_nbytes(t_inp_hidden) != nbytes) {
+                LLAMA_LOG_ERROR("%s: stage %s hidden input byte size mismatch; expected %zu, got %zu\n",
+                        __func__, stage_desc.c_str(), nbytes, ggml_nbytes(t_inp_hidden));
+                ret = GGML_STATUS_FAILED;
+                return false;
+            }
+
+            std::vector<float> hidden_input(graph_ubatch.n_tokens*n_embd);
+            ggml_backend_tensor_get(t_inp_hidden, hidden_input.data(), 0, nbytes);
+
+            const auto * hidden_expected = graph_ubatch.embd;
+            float max_abs_diff = 0.0f;
+            size_t mismatch_count = 0;
+
+            for (size_t i = 0; i < hidden_input.size(); ++i) {
+                const float diff = std::fabs(hidden_input[i] - hidden_expected[i]);
+                max_abs_diff = std::max(max_abs_diff, diff);
+                mismatch_count += hidden_input[i] != hidden_expected[i];
+            }
+
+            LLAMA_LOG_INFO("%s: stage %s hidden handoff verify: elements = %zu, mismatches = %zu, max_abs_diff = %.9g\n",
+                    __func__, stage_desc.c_str(), hidden_input.size(), mismatch_count, max_abs_diff);
+        }
 
         const auto status = graph_compute(res->get_gf(), graph_ubatch.n_tokens > 1);
         if (status != GGML_STATUS_SUCCESS) {
@@ -1530,9 +1548,6 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
         }
 
         ggml_backend_sched_synchronize(sched.get());
-
-        LLAMA_LOG_INFO("process_split_layer_ubatch: stage %s: compute done and synchronized\n",
-                stage_desc.c_str());
 
         return true;
     };
@@ -1555,8 +1570,6 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
 
         ggml_backend_tensor_get(t_hidden, hidden.data(), 0, nbytes);
 
-        LLAMA_LOG_INFO("process_split_layer_ubatch: copied hidden state, bytes = %zu\n", nbytes);
-
         return true;
     };
 
@@ -1569,13 +1582,11 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
 
     llm_graph_result tmp_res(gf_res_prev->get_max_nodes());
 
-    LLAMA_LOG_INFO("%s: running embedding graph\n", __func__);
     if (!run_graph(&tmp_res, ubatch, 0, -1) || !copy_hidden(&tmp_res)) {
         return nullptr;
     }
 
     for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
-        LLAMA_LOG_INFO("%s: running layer %d/%u graph\n", __func__, il, model.hparams.n_layer);
         llama_ubatch hidden_ubatch = make_hidden_ubatch();
         if (!run_graph(&tmp_res, hidden_ubatch, 1, il) || !copy_hidden(&tmp_res)) {
             return nullptr;
@@ -1584,14 +1595,11 @@ llm_graph_result * llama_context::process_split_layer_ubatch(const llama_ubatch 
 
     auto * res = gf_res_prev.get();
     llama_ubatch hidden_ubatch = make_hidden_ubatch();
-    LLAMA_LOG_INFO("%s: running output graph\n", __func__);
     if (!run_graph(res, hidden_ubatch, 2, -1)) {
         return nullptr;
     }
 
     ret = GGML_STATUS_SUCCESS;
-
-    LLAMA_LOG_INFO("%s: end split-layer ubatch\n", __func__);
 
     return res;
 }
@@ -1889,10 +1897,6 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 int llama_context::decode(const llama_batch & batch_inp) {
     GGML_ASSERT((!batch_inp.token && batch_inp.embd) || (batch_inp.token && !batch_inp.embd)); // NOLINT
 
-    if (model.uses_split_layer_graph()) {
-        LLAMA_LOG_INFO("%s: enter split_layer_graph decode, n_tokens = %d\n", __func__, batch_inp.n_tokens);
-    }
-
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2049,10 +2053,6 @@ int llama_context::decode(const llama_batch & batch_inp) {
         }
 
         ggml_status status;
-        if (model.uses_split_layer_graph()) {
-            LLAMA_LOG_INFO("%s: calling process_ubatch for split_layer_graph, ubatch n_tokens = %u, n_outputs = %d\n",
-                    __func__, ubatch.n_tokens, n_outputs);
-        }
         const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_DECODER, mctx.get(), status);
 
         if (!res) {

@@ -7,7 +7,7 @@
 
 static void print_usage(int, char ** argv) {
     printf("\nexample usage:\n");
-    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [--split-layer-graph] [prompt]\n", argv[0]);
+    printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [--split-layer-graph] [--stream-layers] [--stream-window n] [--no-mmap] [prompt]\n", argv[0]);
     printf("\n");
 }
 
@@ -24,6 +24,10 @@ int main(int argc, char ** argv) {
     int n_predict = 32;
     // experimental CPU-only split-per-layer graph execution
     bool split_layer_graph = false;
+    // experimental CPU-only layer streaming
+    bool stream_layers = false;
+    uint32_t stream_window = 1;
+    bool use_mmap = true;
 
     // parse command line arguments
 
@@ -63,6 +67,22 @@ int main(int argc, char ** argv) {
                 }
             } else if (strcmp(argv[i], "--split-layer-graph") == 0) {
                 split_layer_graph = true;
+            } else if (strcmp(argv[i], "--stream-layers") == 0) {
+                stream_layers = true;
+            } else if (strcmp(argv[i], "--stream-window") == 0) {
+                if (i + 1 < argc) {
+                    try {
+                        stream_window = std::stoul(argv[++i]);
+                    } catch (...) {
+                        print_usage(argc, argv);
+                        return 1;
+                    }
+                } else {
+                    print_usage(argc, argv);
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--no-mmap") == 0) {
+                use_mmap = false;
             } else {
                 // prompt starts here
                 break;
@@ -89,8 +109,11 @@ int main(int argc, char ** argv) {
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = ngl;
+    model_params.use_mmap = use_mmap;
+    model_params.stream_layers = stream_layers;
+    model_params.stream_window = stream_window;
     model_params.split_layer_graph = split_layer_graph;
-    if (split_layer_graph) {
+    if (split_layer_graph || stream_layers) {
         static ggml_backend_dev_t no_devices[] = { nullptr };
         model_params.devices = no_devices;
         model_params.n_gpu_layers = 0;

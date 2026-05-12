@@ -259,8 +259,6 @@ llm_build_llama_stream_layer::llm_build_llama_stream_layer(const llama_model & m
 llm_build_llama_split_layer::llm_build_llama_split_layer(const llama_model & model, const llm_graph_params & params, int il) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
-    LLAMA_LOG_INFO("%s: begin building LLaMA resident layer graph, il = %d\n", __func__, il);
-
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
     GGML_ASSERT(n_embd_head == n_rot);
     GGML_ASSERT(il >= 0 && il < n_layer);
@@ -352,7 +350,6 @@ llm_build_llama_split_layer::llm_build_llama_split_layer(const llama_model & mod
 
     ggml_build_forward_expand(gf, cur);
 
-    LLAMA_LOG_INFO("%s: end building LLaMA resident layer graph, il = %d\n", __func__, il);
 }
 
 llm_build_llama_stream_output::llm_build_llama_stream_output(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
