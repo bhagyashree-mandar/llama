@@ -23,6 +23,13 @@ class llama_io_write_i;
 struct llama_memory_i;
 struct llama_memory_context_i;
 
+struct llama_layer_trace_state {
+    int expected_layer = 0;
+    int64_t trace_id = 0;
+    int64_t t_prev_us = 0;
+    int64_t t_start_us = 0;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -316,6 +323,9 @@ private:
     void *              abort_callback_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+
+    std::unique_ptr<llama_layer_trace_state> layer_trace;
+    int64_t mem_trace_graph_id = 0;
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

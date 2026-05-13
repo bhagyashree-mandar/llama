@@ -2,6 +2,8 @@
 
 #include "ggml.h" // for ggml_log_level
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,21 @@ struct time_meas {
 
     int64_t & t_acc;
 };
+
+struct llama_mem_trace_sample {
+    bool has_current_rss = false;
+    bool has_peak_rss    = false;
+
+    size_t rss_bytes      = 0;
+    size_t peak_rss_bytes = 0;
+
+    int64_t minor_faults = 0;
+    int64_t major_faults = 0;
+};
+
+bool llama_mem_trace_enabled();
+llama_mem_trace_sample llama_mem_trace_sample_now();
+void llama_mem_trace_log(const char * label);
 
 template <typename T>
 struct buffer_view {

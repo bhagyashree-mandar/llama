@@ -13,6 +13,8 @@
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -20,6 +22,40 @@
 //
 // llama_context
 //
+
+static bool llama_layer_trace_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
+    auto * trace = static_cast<llama_layer_trace_state *>(user_data);
+
+    int il = -1;
+    if (std::sscanf(t->name, "ffn_out-%d", &il) != 1) {
+        return false;
+    }
+
+    if (ask) {
+        return true;
+    }
+
+    if (il < trace->expected_layer) {
+        return true;
+    }
+
+    const int64_t now_us = ggml_time_us();
+    const double layer_ms = (now_us - trace->t_prev_us) / 1000.0;
+    const double total_ms = (now_us - trace->t_start_us) / 1000.0;
+
+    if (il == trace->expected_layer) {
+        LLAMA_LOG_INFO("layer_trace: graph %" PRId64 " reached layer %d output in %.3f ms (total %.3f ms, order ok)\n",
+                trace->trace_id, il, layer_ms, total_ms);
+    } else {
+        LLAMA_LOG_WARN("layer_trace: graph %" PRId64 " reached layer %d output in %.3f ms (total %.3f ms, expected layer %d)\n",
+                trace->trace_id, il, layer_ms, total_ms, trace->expected_layer);
+    }
+
+    trace->expected_layer = il + 1;
+    trace->t_prev_us = now_us;
+
+    return true;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -31,6 +67,7 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+    llama_mem_trace_log("before context init");
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
@@ -64,6 +101,18 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    const char * LLAMA_LAYER_TRACE = getenv("LLAMA_LAYER_TRACE");
+    if (LLAMA_LAYER_TRACE && atoi(LLAMA_LAYER_TRACE) != 0) {
+        if (cparams.cb_eval != nullptr) {
+            LLAMA_LOG_WARN("%s: LLAMA_LAYER_TRACE is disabled because a custom eval callback is already configured\n", __func__);
+        } else {
+            layer_trace = std::make_unique<llama_layer_trace_state>();
+            cparams.cb_eval = llama_layer_trace_cb_eval;
+            cparams.cb_eval_user_data = layer_trace.get();
+            LLAMA_LOG_INFO("%s: full-graph LLaMA layer tracing enabled via LLAMA_LAYER_TRACE\n", __func__);
+        }
+    }
 
     // Initialize backend samplers here so they are part of the sampling graph
     // before the reserve passes run later in this function. This avoids a later
@@ -364,6 +413,8 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    llama_mem_trace_log("after context init");
 }
 
 llama_context::~llama_context() {
@@ -2188,9 +2239,27 @@ ggml_status llama_context::graph_compute(
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
     }
 
+    if (layer_trace) {
+        layer_trace->expected_layer = 0;
+        layer_trace->trace_id++;
+        layer_trace->t_start_us = ggml_time_us();
+        layer_trace->t_prev_us  = layer_trace->t_start_us;
+    }
+
+    if (llama_mem_trace_enabled()) {
+        mem_trace_graph_id++;
+        const std::string label = format("graph %" PRId64 " begin", mem_trace_graph_id);
+        llama_mem_trace_log(label.c_str());
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (llama_mem_trace_enabled()) {
+        const std::string label = format("graph %" PRId64 " end", mem_trace_graph_id);
+        llama_mem_trace_log(label.c_str());
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));

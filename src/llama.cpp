@@ -122,6 +122,8 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
     model.t_start_us = tm.t_start_us;
 
     try {
+        llama_mem_trace_log("before model load");
+
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.use_mmap, params.use_direct_io,
             params.check_tensors, params.no_alloc, params.kv_overrides, params.tensor_buft_overrides);
 
@@ -154,12 +156,15 @@ static int llama_model_load(struct gguf_context * metadata, llama_model_set_tens
 
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
+            llama_mem_trace_log("after model load");
             return 0;
         }
 
         if (!model.load_tensors(ml)) {
             return -2;
         }
+
+        llama_mem_trace_log("after model load");
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());
         return -1;
@@ -555,4 +560,3 @@ const char * llama_print_system_info(void) {
 
     return s.c_str();
 }
-

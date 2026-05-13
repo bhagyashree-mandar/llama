@@ -6,9 +6,18 @@
 #include <cinttypes>
 #include <climits>
 #include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <sstream>
+
+#if defined(__APPLE__)
+#    include <mach/mach.h>
+#    include <sys/resource.h>
+#elif defined(__linux__)
+#    include <sys/resource.h>
+#endif
 
 struct llama_logger_state {
     ggml_log_callback log_callback = llama_log_callback_default;
@@ -81,6 +90,80 @@ void replace_all(std::string & s, const std::string & search, const std::string 
     }
     builder.append(s, last_pos, std::string::npos);
     s = std::move(builder);
+}
+
+bool llama_mem_trace_enabled() {
+    const char * env = getenv("LLAMA_MEM_TRACE");
+    return env != nullptr && atoi(env) != 0;
+}
+
+llama_mem_trace_sample llama_mem_trace_sample_now() {
+    llama_mem_trace_sample sample;
+
+#if defined(__APPLE__)
+    mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
+        sample.has_current_rss = true;
+        sample.rss_bytes = info.resident_size;
+    }
+
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        sample.has_peak_rss = true;
+        sample.peak_rss_bytes = usage.ru_maxrss;
+        sample.minor_faults = usage.ru_minflt;
+        sample.major_faults = usage.ru_majflt;
+    }
+#elif defined(__linux__)
+    FILE * f = fopen("/proc/self/status", "r");
+    if (f != nullptr) {
+        char line[256];
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            size_t value_kib = 0;
+            if (sscanf(line, "VmRSS: %zu kB", &value_kib) == 1) {
+                sample.has_current_rss = true;
+                sample.rss_bytes = value_kib * 1024;
+            } else if (sscanf(line, "VmHWM: %zu kB", &value_kib) == 1) {
+                sample.has_peak_rss = true;
+                sample.peak_rss_bytes = value_kib * 1024;
+            }
+        }
+        fclose(f);
+    }
+
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        sample.minor_faults = usage.ru_minflt;
+        sample.major_faults = usage.ru_majflt;
+    }
+#endif
+
+    return sample;
+}
+
+void llama_mem_trace_log(const char * label) {
+    if (!llama_mem_trace_enabled()) {
+        return;
+    }
+
+    const llama_mem_trace_sample sample = llama_mem_trace_sample_now();
+    const double rss_mib  = sample.rss_bytes      / 1024.0 / 1024.0;
+    const double peak_mib = sample.peak_rss_bytes / 1024.0 / 1024.0;
+
+    if (sample.has_current_rss && sample.has_peak_rss) {
+        LLAMA_LOG_INFO("mem_trace: %s: rss=%.2f MiB, peak=%.2f MiB, minflt=%" PRId64 ", majflt=%" PRId64 "\n",
+                label, rss_mib, peak_mib, sample.minor_faults, sample.major_faults);
+    } else if (sample.has_current_rss) {
+        LLAMA_LOG_INFO("mem_trace: %s: rss=%.2f MiB, peak=n/a, minflt=%" PRId64 ", majflt=%" PRId64 "\n",
+                label, rss_mib, sample.minor_faults, sample.major_faults);
+    } else if (sample.has_peak_rss) {
+        LLAMA_LOG_INFO("mem_trace: %s: rss=n/a, peak=%.2f MiB, minflt=%" PRId64 ", majflt=%" PRId64 "\n",
+                label, peak_mib, sample.minor_faults, sample.major_faults);
+    } else {
+        LLAMA_LOG_INFO("mem_trace: %s: rss=n/a, peak=n/a, minflt=%" PRId64 ", majflt=%" PRId64 "\n",
+                label, sample.minor_faults, sample.major_faults);
+    }
 }
 
 std::string format(const char * fmt, ...) {
