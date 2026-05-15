@@ -1,6 +1,8 @@
 #include "llama.h"
+
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -11,17 +13,69 @@ static void print_usage(int, char ** argv) {
     printf("\n");
 }
 
+struct layer_cb_state {
+    int current_layer = -1;
+    int completed_layer = -1;
+};
+
+static bool parse_layer_marker(const char * name, int & layer) {
+    const char * dash = strrchr(name, '-');
+    if (!dash || dash[1] == '\0') {
+        return false;
+    }
+
+    char * end = nullptr;
+    const long value = strtol(dash + 1, &end, 10);
+    if (!end || *end != '\0' || value < 0) {
+        return false;
+    }
+
+    layer = (int) value;
+    return true;
+}
+
+// Called by ggml_backend_sched_compute_splits for graph nodes.
+//   ask=true  -> return true to force a sync+notification at this node
+//   ask=false -> requested node finished computing and the backend is synchronized
+static bool my_layer_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    layer_cb_state * state = (layer_cb_state *) user_data;
+
+    if (!ask) {
+        fprintf(stderr, "[layer_cb] ask=false <<< layer %2d DONE   (tensor='%s')\n", state->completed_layer, t->name);
+        return true; // return false to abort rest of graph
+    }
+
+    int layer = -1;
+    if (!parse_layer_marker(t->name, layer)) {
+        return false;
+    }
+
+    if (layer != state->current_layer) {
+        fprintf(stderr, "[layer_cb] ask=true  >>> layer %2d BEGIN  (tensor='%s')\n", layer, t->name);
+        state->current_layer = layer;
+    }
+
+    // l_out-N is the final per-layer marker emitted by the LLaMA graph builder.
+    // Request a scheduler boundary there so ask=false means layer N is computed.
+    if (strncmp(t->name, "l_out-", strlen("l_out-")) == 0) {
+        state->completed_layer = layer;
+        return true;
+    }
+
+    return false;
+}
+
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
 
     // path to the model gguf file
     std::string model_path;
     // prompt to generate text from
-    std::string prompt = "Hello my name is";
+    std::string prompt    = "Hello my name is";
     // number of layers to offload to the GPU
-    int ngl = 99;
+    int         ngl       = 99;
     // number of tokens to predict
-    int n_predict = 32;
+    int         n_predict = 32;
 
     // parse command line arguments
 
@@ -84,12 +138,15 @@ int main(int argc, char ** argv) {
     // initialize the model
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = ngl;
+    model_params.n_gpu_layers       = ngl;
+    model_params.split_mode         = LLAMA_SPLIT_MODE_NONE;
+    model_params.main_gpu           = -1;
+    model_params.use_extra_bufts    = false;
 
     llama_model * model = llama_model_load_from_file(model_path.c_str(), model_params);
 
     if (model == NULL) {
-        fprintf(stderr , "%s: error: unable to load model\n" , __func__);
+        fprintf(stderr, "%s: error: unable to load model\n", __func__);
         return 1;
     }
 
@@ -101,7 +158,8 @@ int main(int argc, char ** argv) {
 
     // allocate space for the tokens and tokenize the prompt
     std::vector<llama_token> prompt_tokens(n_prompt);
-    if (llama_tokenize(vocab, prompt.c_str(), prompt.size(), prompt_tokens.data(), prompt_tokens.size(), true, true) < 0) {
+    if (llama_tokenize(vocab, prompt.c_str(), prompt.size(), prompt_tokens.data(), prompt_tokens.size(), true, true) <
+        0) {
         fprintf(stderr, "%s: error: failed to tokenize the prompt\n", __func__);
         return 1;
     }
@@ -110,23 +168,27 @@ int main(int argc, char ** argv) {
 
     llama_context_params ctx_params = llama_context_default_params();
     // n_ctx is the context size
-    ctx_params.n_ctx = n_prompt + n_predict - 1;
+    ctx_params.n_ctx                = n_prompt + n_predict - 1;
     // n_batch is the maximum number of tokens that can be processed in a single call to llama_decode
-    ctx_params.n_batch = n_prompt;
+    ctx_params.n_batch              = n_prompt;
     // enable performance counters
-    ctx_params.no_perf = false;
+    ctx_params.no_perf              = false;
+
+    static layer_cb_state cb_state;
+    ctx_params.cb_eval           = my_layer_cb;
+    ctx_params.cb_eval_user_data = &cb_state;
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
 
     if (ctx == NULL) {
-        fprintf(stderr , "%s: error: failed to create the llama_context\n" , __func__);
+        fprintf(stderr, "%s: error: failed to create the llama_context\n", __func__);
         return 1;
     }
 
     // initialize the sampler
 
-    auto sparams = llama_sampler_chain_default_params();
-    sparams.no_perf = false;
+    auto sparams         = llama_sampler_chain_default_params();
+    sparams.no_perf      = false;
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
 
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
@@ -135,7 +197,7 @@ int main(int argc, char ** argv) {
 
     for (auto id : prompt_tokens) {
         char buf[128];
-        int n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
+        int  n = llama_token_to_piece(vocab, id, buf, sizeof(buf), 0, true);
         if (n < 0) {
             fprintf(stderr, "%s: error: failed to convert token to piece\n", __func__);
             return 1;
@@ -164,11 +226,11 @@ int main(int argc, char ** argv) {
 
     // main loop
 
-    const auto t_main_start = ggml_time_us();
-    int n_decode = 0;
+    const auto  t_main_start = ggml_time_us();
+    int         n_decode     = 0;
     llama_token new_token_id;
 
-    for (int n_pos = 0; n_pos + batch.n_tokens < n_prompt + n_predict; ) {
+    for (int n_pos = 0; n_pos + batch.n_tokens < n_prompt + n_predict;) {
         // evaluate the current batch with the transformer model
         if (llama_decode(ctx, batch)) {
             fprintf(stderr, "%s : failed to eval, return code %d\n", __func__, 1);
@@ -187,7 +249,7 @@ int main(int argc, char ** argv) {
             }
 
             char buf[128];
-            int n = llama_token_to_piece(vocab, new_token_id, buf, sizeof(buf), 0, true);
+            int  n = llama_token_to_piece(vocab, new_token_id, buf, sizeof(buf), 0, true);
             if (n < 0) {
                 fprintf(stderr, "%s: error: failed to convert token to piece\n", __func__);
                 return 1;
@@ -207,8 +269,8 @@ int main(int argc, char ** argv) {
 
     const auto t_main_end = ggml_time_us();
 
-    fprintf(stderr, "%s: decoded %d tokens in %.2f s, speed: %.2f t/s\n",
-            __func__, n_decode, (t_main_end - t_main_start) / 1000000.0f, n_decode / ((t_main_end - t_main_start) / 1000000.0f));
+    fprintf(stderr, "%s: decoded %d tokens in %.2f s, speed: %.2f t/s\n", __func__, n_decode,
+            (t_main_end - t_main_start) / 1000000.0f, n_decode / ((t_main_end - t_main_start) / 1000000.0f));
 
     fprintf(stderr, "\n");
     llama_perf_sampler_print(smpl);
