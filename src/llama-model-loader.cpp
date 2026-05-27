@@ -1323,30 +1323,182 @@ void llama_model_loader::done_getting_tensors() const {
     }
 }
 
-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    if (use_mmap) {
-        mappings.reserve(files.size());
-        mmaps_used.reserve(files.size());
-        for (const auto & file : files) {
-            bool is_numa = false;
+void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps, bool layer_mappings_enabled, int n_layer) {
+    use_layer_mappings = false;
+    mapping_ranges.clear();
+    layer_mappings.clear();
+    tensor_mapping_ids.clear();
 
-            auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (dev) {
-                auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
-                if (is_numa_fn) {
-                    is_numa = is_numa_fn();
+    if (use_mmap) {
+        bool is_numa = false;
+
+        auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (dev) {
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
+            if (is_numa_fn) {
+                is_numa = is_numa_fn();
+            }
+        }
+
+        if (layer_mappings_enabled) {
+            if (n_layer <= 0) {
+                throw std::runtime_error("layer mmap requested with invalid layer count");
+            }
+
+            use_layer_mappings = true;
+            layer_mappings.resize(n_layer);
+
+            struct layer_group {
+                int layer = -1;
+                uint16_t file_idx = 0;
+                size_t first = 0;
+                size_t last = 0;
+                std::vector<llama_layer_tensor_ref> tensors;
+            };
+
+            std::map<std::pair<int, uint16_t>, layer_group> grouped_layers;
+            std::vector<layer_group> non_layer_groups;
+
+            for (const auto & it : weights_map) {
+                const auto & name = it.first;
+                const auto & weight = it.second;
+
+                const size_t first = weight.offs;
+                const size_t nbytes = ggml_nbytes(weight.tensor);
+                const size_t last = first + nbytes;
+
+                int il = -1;
+                int pos = 0;
+                const bool is_layer_tensor = sscanf(name.c_str(), "blk.%d.%n", &il, &pos) == 1 && pos > 0;
+
+                llama_layer_tensor_ref ref {
+                    /*.name     =*/ name,
+                    /*.tensor   =*/ weight.tensor,
+                    /*.file_idx =*/ weight.idx,
+                    /*.file_off =*/ first,
+                    /*.nbytes   =*/ nbytes,
+                };
+
+                if (is_layer_tensor) {
+                    if (il < 0 || il >= n_layer) {
+                        throw std::runtime_error(format("layer mmap found invalid layer tensor '%s'", name.c_str()));
+                    }
+
+                    auto & group = grouped_layers[std::make_pair(il, weight.idx)];
+                    if (group.tensors.empty()) {
+                        group.layer = il;
+                        group.file_idx = weight.idx;
+                        group.first = first;
+                        group.last = last;
+                    } else {
+                        group.first = std::min(group.first, first);
+                        group.last  = std::max(group.last,  last);
+                    }
+                    group.tensors.push_back(std::move(ref));
+                } else {
+                    layer_group group;
+                    group.layer = -1;
+                    group.file_idx = weight.idx;
+                    group.first = first;
+                    group.last = last;
+                    group.tensors.push_back(std::move(ref));
+                    non_layer_groups.push_back(std::move(group));
                 }
             }
 
-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch ? -1 : 0, is_numa);
-            mmaps_used.emplace_back(mapping->size(), 0);
-            if (mlock_mmaps) {
-                std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
-                mlock_mmap->init(mapping->addr());
-                mlock_mmaps->emplace_back(std::move(mlock_mmap));
+            const size_t alignment = llama_mmap::alignment();
+            auto add_group_mapping = [&](const layer_group & group) {
+                const size_t file_size = files.at(group.file_idx)->size();
+                if (group.last > file_size || group.first > group.last) {
+                    throw std::runtime_error(format("layer mmap range [%zu, %zu) is outside file %u size %zu",
+                                group.first, group.last, group.file_idx, file_size));
+                }
+
+                const size_t map_off = (group.first / alignment) * alignment;
+                size_t map_end = group.last;
+                if (map_end % alignment != 0) {
+                    map_end += alignment - map_end % alignment;
+                    if (map_end < group.last || map_end > file_size) {
+                        map_end = file_size;
+                    }
+                }
+                const size_t map_size = map_end - map_off;
+                if (map_size == 0 || group.last > map_off + map_size) {
+                    throw std::runtime_error(format("invalid layer mmap range for file %u: first=%zu last=%zu map_off=%zu map_size=%zu",
+                                group.file_idx, group.first, group.last, map_off, map_size));
+                }
+
+                std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(
+                        files.at(group.file_idx).get(), map_off, map_size, prefetch ? -1 : 0, is_numa);
+
+                llama_layer_mapping_range range {
+                    /*.layer    =*/ group.layer,
+                    /*.file_idx =*/ group.file_idx,
+                    /*.first    =*/ group.first,
+                    /*.last     =*/ group.last,
+                    /*.map_off  =*/ map_off,
+                    /*.map_size =*/ map_size,
+                    /*.addr     =*/ mapping->addr(),
+                    /*.tensors  =*/ group.tensors,
+                };
+
+                const uint32_t mapping_id = (uint32_t) mappings.size();
+                for (const auto & tensor : range.tensors) {
+                    if (!tensor_mapping_ids.emplace(tensor.name, mapping_id).second) {
+                        throw std::runtime_error(format("tensor '%s' already has a layer mmap mapping", tensor.name.c_str()));
+                    }
+                }
+                if (range.layer >= 0) {
+                    layer_mappings.at(range.layer).push_back(mapping_id);
+                }
+
+                mmaps_used.emplace_back(mapping->size(), 0);
+                if (mlock_mmaps) {
+                    std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
+                    mlock_mmap->init(mapping->addr());
+                    mlock_mmaps->emplace_back(std::move(mlock_mmap));
+                }
+                mappings.emplace_back(std::move(mapping));
+                mapping_ranges.push_back(std::move(range));
+            };
+
+            for (const auto & it : grouped_layers) {
+                add_group_mapping(it.second);
             }
-            mappings.emplace_back(std::move(mapping));
+            for (const auto & group : non_layer_groups) {
+                add_group_mapping(group);
+            }
+
+            LLAMA_LOG_INFO("%s: layer mmap enabled, mappings = %zu, layers = %d\n", __func__, mappings.size(), n_layer);
+        } else {
+            mappings.reserve(files.size());
+            mmaps_used.reserve(files.size());
+            for (uint32_t idx = 0; idx < files.size(); ++idx) {
+                const auto & file = files[idx];
+
+                std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch ? -1 : 0, is_numa);
+
+                llama_layer_mapping_range range {
+                    /*.layer    =*/ -1,
+                    /*.file_idx =*/ (uint16_t) idx,
+                    /*.first    =*/ 0,
+                    /*.last     =*/ mapping->size(),
+                    /*.map_off  =*/ 0,
+                    /*.map_size =*/ mapping->size(),
+                    /*.addr     =*/ mapping->addr(),
+                    /*.tensors  =*/ {},
+                };
+
+                mmaps_used.emplace_back(mapping->size(), 0);
+                if (mlock_mmaps) {
+                    std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
+                    mlock_mmap->init(mapping->addr());
+                    mlock_mmaps->emplace_back(std::move(mlock_mmap));
+                }
+                mapping_ranges.push_back(std::move(range));
+                mappings.emplace_back(std::move(mapping));
+            }
         }
     }
 
@@ -1373,15 +1525,69 @@ void llama_model_loader::get_mapping_range(size_t * first, size_t * last, void *
     }
 }
 
+void llama_model_loader::get_mapping_range_by_id(size_t * first, size_t * last, void ** addr, uint32_t mapping_id, ggml_context * ctx) const {
+    GGML_ASSERT(!mappings.empty());
+    GGML_ASSERT(mapping_id < mappings.size());
+    GGML_ASSERT(mapping_id < mapping_ranges.size());
+    const auto & mapping = mappings.at(mapping_id);
+
+    if (!use_layer_mappings) {
+        get_mapping_range(first, last, addr, mapping_id, ctx);
+        return;
+    }
+
+    bool found = false;
+    for (ggml_tensor * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+        auto it = tensor_mapping_ids.find(ggml_get_name(tensor));
+        if (it != tensor_mapping_ids.end() && it->second == mapping_id) {
+            found = true;
+            break;
+        }
+    }
+
+    if (!found) {
+        *first = 1;
+        *last = 0;
+        *addr = mapping->addr();
+        return;
+    }
+
+    *first = 0;
+    *last  = mapping->size();
+    *addr  = mapping->addr();
+}
+
+uint32_t llama_model_loader::get_tensor_mapping_id(const char * name) const {
+    if (!use_layer_mappings) {
+        return require_weight(name).idx;
+    }
+
+    auto it = tensor_mapping_ids.find(name);
+    if (it == tensor_mapping_ids.end()) {
+        throw std::runtime_error(format("tensor '%s' does not have a layer mmap mapping", name));
+    }
+    return it->second;
+}
+
+bool llama_model_loader::has_layer_mappings() const {
+    return use_layer_mappings;
+}
+
 void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
     const auto & w = require_weight(ggml_get_name(cur));
 
     if (use_mmap) {
-        const auto & mapping = mappings.at(w.idx);
+        const uint32_t mapping_id = get_tensor_mapping_id(ggml_get_name(cur));
+        const auto & mapping = mappings.at(mapping_id);
+        const auto & range = mapping_ranges.at(mapping_id);
+        if (w.offs < range.map_off || w.offs + ggml_nbytes(cur) > range.map_off + range.map_size) {
+            throw std::runtime_error(format("tensor '%s' is outside its mmap range", ggml_get_name(cur)));
+        }
+        const size_t offset = w.offs - range.map_off;
         if (cur->data == nullptr) {
-            cur->data = (uint8_t *)mapping->addr() + w.offs;
+            cur->data = (uint8_t *)mapping->addr() + offset;
         } else {
-            memcpy(cur->data, (uint8_t *)mapping->addr() + w.offs, ggml_nbytes(cur));
+            memcpy(cur->data, (uint8_t *)mapping->addr() + offset, ggml_nbytes(cur));
         }
     } else {
         GGML_ASSERT(cur->data != nullptr);
@@ -1527,12 +1733,18 @@ bool llama_model_loader::load_all_data(
         size_t n_size = ggml_nbytes(cur);
 
         if (use_mmap) {
-            const auto & mapping = mappings.at(weight->idx);
-            ggml_backend_buffer_t buf_mmap = nullptr;
-            if (bufs.count(weight->idx)) {
-                buf_mmap = bufs.at(weight->idx);
+            const uint32_t mapping_id = get_tensor_mapping_id(ggml_get_name(cur));
+            const auto & mapping = mappings.at(mapping_id);
+            const auto & range = mapping_ranges.at(mapping_id);
+            if (weight->offs < range.map_off || weight->offs + n_size > range.map_off + range.map_size) {
+                throw std::runtime_error(format("tensor '%s' is outside its mmap range", ggml_get_name(cur)));
             }
-            uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
+            ggml_backend_buffer_t buf_mmap = nullptr;
+            if (bufs.count(mapping_id)) {
+                buf_mmap = bufs.at(mapping_id);
+            }
+            const size_t mapping_off = weight->offs - range.map_off;
+            uint8_t * data = (uint8_t *) mapping->addr() + mapping_off;
 
             if (check_tensors) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
@@ -1544,13 +1756,13 @@ bool llama_model_loader::load_all_data(
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
                 if (lmlocks) {
-                    const auto & lmlock = lmlocks->at(weight->idx);
-                    lmlock->grow_to(weight->offs + n_size);
+                    const auto & lmlock = lmlocks->at(mapping_id);
+                    lmlock->grow_to(mapping_off + n_size);
                 }
 
-                auto & mmap_used = mmaps_used[weight->idx];
-                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
-                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                auto & mmap_used = mmaps_used[mapping_id];
+                mmap_used.first  = std::min(mmap_used.first,  mapping_off);
+                mmap_used.second = std::max(mmap_used.second, mapping_off + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -655,6 +656,9 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<llama_model_loader::llama_layer_mapping_range> layer_mapping_ranges;
+    std::vector<std::vector<uint32_t>> layer_mappings;
+    bool use_layer_mappings = false;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2994,6 +2998,26 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
+    const bool use_layer_mmap = [] {
+        const char * env = std::getenv("LLAMA_LAYER_MMAP");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+
+    if (use_layer_mmap) {
+        if (arch != LLM_ARCH_LLAMA) {
+            throw std::runtime_error("layer mmap is only supported for LLaMA models");
+        }
+        if (!ml.use_mmap) {
+            throw std::runtime_error("layer mmap requires mmap");
+        }
+        if (n_gpu_layers != 0) {
+            throw std::runtime_error("layer mmap requires n_gpu_layers == 0");
+        }
+        if (params.use_extra_bufts) {
+            throw std::runtime_error("layer mmap requires CPU_REPACK disabled");
+        }
+        LLAMA_LOG_INFO("%s: experimental layer mmap enabled\n", __func__);
+    }
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
@@ -7927,7 +7951,10 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.init_mappings(false, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    ml.init_mappings(false, use_mlock ? &pimpl->mlock_mmaps : nullptr, use_layer_mmap, hparams.n_layer);
+    pimpl->use_layer_mappings = ml.has_layer_mappings();
+    pimpl->layer_mapping_ranges = ml.mapping_ranges;
+    pimpl->layer_mappings = ml.layer_mappings;
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -7935,7 +7962,8 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     ctx_buf_maps.reserve(ml.ctx_map.size());
 
     // Ensure we have enough capacity for the maximum backend buffer we will potentially create
-    const size_t n_max_backend_buffer = ml.ctx_map.size() * ml.files.size();
+    const size_t n_mapping_ids = ml.has_layer_mappings() ? ml.mappings.size() : ml.files.size();
+    const size_t n_max_backend_buffer = ml.ctx_map.size() * n_mapping_ids;
     pimpl->ctxs_bufs.reserve(n_max_backend_buffer);
 
     for (auto & [buft, ctx_ptr] : ml.ctx_map) {
@@ -7966,14 +7994,14 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         std::vector<ggml_backend_buffer_ptr> bufs;
         if (ml.use_mmap && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
-            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+            for (uint32_t idx = 0; idx < n_mapping_ids; idx++) {
                 // only the mmap region containing the tensors in the model is mapped to the backend buffer
                 // this is important for metal with apple silicon: if the entire model could be mapped to a metal buffer,
                 //     then we could just use metal for all layers
                 // this allows using partial offloading when the model size exceeds the metal buffer size, but not the RAM size
                 void * addr = nullptr;
                 size_t first, last; // NOLINT
-                ml.get_mapping_range(&first, &last, &addr, idx, ctx);
+                ml.get_mapping_range_by_id(&first, &last, &addr, idx, ctx);
                 if (first >= last) {
                     continue;
                 }
@@ -8005,7 +8033,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
             }
             bufs.emplace_back(buf);
-            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+            for (uint32_t idx = 0; idx < n_mapping_ids; idx++) {
                 buf_map.emplace(idx, buf);
             }
         }

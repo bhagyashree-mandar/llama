@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
@@ -47,6 +48,25 @@ struct llama_model_loader {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
         }
+    };
+
+    struct llama_layer_tensor_ref {
+        std::string name;
+        ggml_tensor * tensor = nullptr;
+        uint16_t file_idx = 0;
+        size_t file_off = 0;
+        size_t nbytes = 0;
+    };
+
+    struct llama_layer_mapping_range {
+        int layer = -1;
+        uint16_t file_idx = 0;
+        size_t first = 0;
+        size_t last = 0;
+        size_t map_off = 0;
+        size_t map_size = 0;
+        void * addr = nullptr;
+        std::vector<llama_layer_tensor_ref> tensors;
     };
 
     // custom comparator to sort weights more nicely by layer
@@ -85,6 +105,10 @@ struct llama_model_loader {
     llama_fver  fver;
 
     llama_mmaps mappings;
+    std::vector<llama_layer_mapping_range> mapping_ranges;
+    std::vector<std::vector<uint32_t>> layer_mappings;
+    std::unordered_map<std::string, uint32_t> tensor_mapping_ids;
+    bool use_layer_mappings = false;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
@@ -186,9 +210,12 @@ struct llama_model_loader {
 
     void done_getting_tensors() const;
 
-    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+    void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr, bool layer_mappings = false, int n_layer = 0);
 
     void get_mapping_range(size_t * first, size_t * last, void ** addr, int idx, ggml_context * ctx) const;
+    void get_mapping_range_by_id(size_t * first, size_t * last, void ** addr, uint32_t mapping_id, ggml_context * ctx) const;
+    uint32_t get_tensor_mapping_id(const char * name) const;
+    bool has_layer_mappings() const;
 
     // for backwards compatibility, does not support ggml-backend
     void load_data_for(struct ggml_tensor * cur) const;
